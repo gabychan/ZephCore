@@ -138,6 +138,100 @@ struct Heard {
 /* The name of the node behind a hash: 0 unknown, 1 known, 2 known among several that share it. */
 typedef int (*NameFn)(void *ctx, Protocol w, const uint8_t *hash, uint8_t size, char *out, size_t cap);
 
+/* A verified advert names a hop only while the bot is on, and only a repeater's advert with a name. */
+inline bool learnsName(bool bot_on, bool repeater, const char *name)
+{
+	return bot_on && repeater && name && name[0];
+}
+
+class MeshCoreNames {
+public:
+	/* An advert older than the one already kept for the key changes nothing. */
+	void note(const uint8_t *key, const char *name, uint32_t timestamp)
+	{
+		size_t i = 0;
+
+		for (; i < _count; i++) {
+			if (memcmp(_entries[i].prefix, key, sizeof(Entry::prefix)) == 0) {
+				break;
+			}
+		}
+		if (i < _count && timestamp < timestampOf(_entries[i])) {
+			return;
+		}
+		if (i == _count) {
+			if (_count < kCapacity) {
+				_count++;
+			} else {
+				i = 0;
+			}
+		}
+		memmove(_entries + i, _entries + i + 1, (_count - i - 1) * sizeof(Entry));
+		Entry &last = _entries[_count - 1];
+
+		memcpy(last.prefix, key, sizeof(last.prefix));
+		memcpy(last.timestamp, &timestamp, sizeof(last.timestamp));
+		memset(last.name, 0, sizeof(last.name));
+		memcpy(last.name, name, zcmd::utf8Cut(name, sizeof(last.name)));
+		sanitize(last.name, sizeof(last.name));
+	}
+
+	/* A 1-byte hash names no hop: one match among the repeaters heard is not proof that it is this one. */
+	static int lookup(void *ctx, Protocol, const uint8_t *hash, uint8_t size, char *out, size_t cap)
+	{
+		const auto &names = *static_cast<const MeshCoreNames *>(ctx);
+		const Entry *match = nullptr;
+
+		if (size < 2) {
+			return 0;
+		}
+		for (size_t i = 0; i < names._count; i++) {
+			const Entry &entry = names._entries[i];
+
+			if (memcmp(entry.prefix, hash, size) == 0) {
+				if (match) {
+					return 0;
+				}
+				match = &entry;
+			}
+		}
+		if (!match) {
+			return 0;
+		}
+		snprintf(out, cap, "%.*s", (int)sizeof(match->name), match->name);
+		return 1;
+	}
+
+private:
+	struct Entry {
+		uint8_t prefix[3];
+		uint8_t timestamp[4];  /* the advert's, unaligned to keep the entry at 17 bytes */
+		char name[10];
+	};
+
+	static uint32_t timestampOf(const Entry &entry)
+	{
+		uint32_t t;
+
+		memcpy(&t, entry.timestamp, sizeof(t));
+		return t;
+	}
+
+	/* A name goes into a channel line: no control byte may break its lines, no '@' may start a mention. */
+	static void sanitize(char *name, size_t cap)
+	{
+		for (size_t i = 0; i < cap && name[i]; i++) {
+			if ((uint8_t)name[i] < 0x20 || name[i] == 0x7f || name[i] == '@') {
+				name[i] = '_';
+			}
+		}
+	}
+
+	static constexpr size_t kCapacity = 128;
+	Entry _entries[kCapacity];  /* Oldest advert first. */
+	uint8_t _count = 0;
+};
+
 /* A channel line is "<sender>: <text>". */
 inline const char *messageOf(const char *line, char *sender, size_t cap)
 {
