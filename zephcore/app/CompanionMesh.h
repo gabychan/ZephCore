@@ -5,14 +5,26 @@
 
 #pragma once
 
+/* ZTC: Companion extensions (OfflineQueue, NeighbourList, PingBot, UI dashboard, Meshtastic) */
+#include <helpers/ContactChange.h>
+#include <helpers/RateLimiter.h>
 #include <helpers/BaseChatMesh.h>
 #include <helpers/BaseSerialInterface.h>
 #include <helpers/MeshTimeSync.h>
+#include <helpers/NeighbourList.h>
+#include <helpers/OfflineQueue.h>
+#include <helpers/ui/ui_dash.h>
 #include <helpers/TransportKeyStore.h>
 #include <ZephyrDataStore.h>
 #include <NodePrefs.h>
 #include <helpers/OffgridPolicy.h>
 #include <zephyr/kernel.h>
+
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+#include <helpers/meshtastic/MtBridge.h>
+#include "MtRelayPort.h"
+#include <helpers/meshtastic/MtPolicy.h>
+#endif
 
 /* Push notification codes */
 #define PUSH_CODE_ADVERT              0x80
@@ -45,10 +57,11 @@
 /* 1 header + 32 pubkey + 1 type + 1 flags + 1 path_len + 64 path + 32 name + 4*4 fields */
 #define CONTACT_FRAME_SIZE 148
 
-#ifdef CONFIG_ZEPHCORE_OFFLINE_QUEUE_SIZE
-#define OFFLINE_QUEUE_SIZE CONFIG_ZEPHCORE_OFFLINE_QUEUE_SIZE
+/* ZTC: byte-sized offline queue capacity */
+#ifdef CONFIG_ZEPHCORE_OFFLINE_QUEUE_BYTES
+#define OFFLINE_QUEUE_BYTES CONFIG_ZEPHCORE_OFFLINE_QUEUE_BYTES
 #else
-#define OFFLINE_QUEUE_SIZE 16
+#define OFFLINE_QUEUE_BYTES (16 * (MAX_FRAME_SIZE + 1))
 #endif
 
 #ifdef CONFIG_ZEPHCORE_ACK_TABLE_SIZE
@@ -95,16 +108,21 @@ public:
 	CompanionMesh(mesh::Radio &radio, mesh::MillisecondClock &ms, mesh::RNG &rng,
 		mesh::RTCClock &rtc, mesh::PacketManager &mgr, mesh::MeshTables &tables,
 		ZephyrDataStore &store);
+	ping::Stats *pingStats() { return &_ping_stats; }  /* ZTC */
 
 	void begin();
 	void loop();
 
-	int getOfflineQueueCount() const { return _offline_queue_count; }
+	int getOfflineQueueCount() const { return _offline_queue.count(); }  /* ZTC */
 
 	/* The one self-advert path (app command and UI buttons alike), so every
 	 * advert honours the location policy, path-hash mode and default scope.
 	 * False if the packet pool was full. */
 	bool sendSelfAdvert(bool flood) override;
+	/* ZTC: "get mc.neighbors": repeaters heard with no hops, best SNR first. */
+	void formatMcNeighbours(char *reply, size_t cap, size_t page, bool recent);
+	/* ZTC: The dashboard page: the best neighbours of each side, and the Meshtastic counters and setup. */
+	void fillDashboardSides(struct ui_dash &d);
 
 	/* One companion-protocol frame from the app; true if handled. */
 	bool handleCmdFrame(const uint8_t *data, size_t len);
@@ -117,6 +135,8 @@ public:
 	void setRadioReconfigureCallback(RadioReconfigureCallback cb) { _radio_reconfig_cb = cb; }
 	void setPinChangeCallback(PinChangeCallback cb) { _pin_change_cb = cb; }
 	void setCLICallback(CompanionCLICallback cb) { _cli_exec_cb = cb; }
+	/* ZTC: Where a line nobody asked for goes on the text console (a traceroute's answer). */
+	void setConsoleNotice(void (*cb)(const char *line)) { _console_notice = cb; }
 
 	/* The companion CLI (upstream MyMesh::handleCommand). Front-ends: the app's
 	 * CMD_RUN_CLI_COMMAND, the USB text console and the v-contact chat (all
@@ -227,6 +247,13 @@ protected:
 	uint32_t calcDirectTimeoutMillisFor(uint32_t pkt_airtime_millis, uint8_t path_len) const override;
 	void onSendTimeout() override;
 	void onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt, uint32_t timestamp, const char *text) override;
+	/* ZTC: Channels may share a secret, so a caller that knows the slot passes it; also ping bot. */
+	void deliverChannelMessage(uint8_t channel_idx, mesh::Packet *pkt, uint32_t timestamp, const char *text);
+	void pingReply(ping::Protocol w, uint8_t channel_idx, ChannelDetails &ch, const ping::Heard &heard, const char *text);
+	static int pingName(void *ctx, ping::Protocol w, const uint8_t *hash, uint8_t size, char *out, size_t cap);
+	ping::Stats _ping_stats = {};
+	RateLimiter _ping_limit[2] = {{ping::kAnswersPerWindow, ping::kAnswerWindowS},
+				      {ping::kAnswersPerWindow, ping::kAnswerWindowS}};  /* by protocol */
 	void onChannelDataRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt, uint16_t data_type,
 		const uint8_t *data, size_t data_len) override;
 	uint8_t onContactRequest(const ContactInfo &contact, uint32_t sender_timestamp, const uint8_t *data, uint8_t len, uint8_t *reply) override;
@@ -267,6 +294,12 @@ protected:
 	uint32_t getLbtCeilingMs() const override { return (uint32_t)prefs.cad_ceiling * 1000U; }
 	uint8_t getExtraAckTransmitCount() const override;
 
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+	/* ZTC: a frame that is not MeshCore goes to the Meshtastic bridge first. */
+	bool onRecvForeign(const uint8_t raw[], int len, float snr, float rssi) override;
+	uint32_t getForeignContentionDelay(const mesh::Packet* packet) override { return _mtport.contentionDelay(*packet); }
+#endif
+
 	/* Adaptive CAD: persist the staircase's learned offset */
 	void onCadOffsetChanged(int8_t offset) override {
 		prefs.cad_offset = offset;
@@ -287,12 +320,166 @@ protected:
 	bool putBlobByKey(const uint8_t key[], int key_len, const uint8_t src_buf[], int len) override;
 
 private:
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+	/* ZTC: Meshtastic bridge, see app/CompanionMeshtastic.cpp.
+	 * Channels "#mt-<name>" (added with mt.channel.add) are Meshtastic channels;
+	 * Meshtastic nodes appear as contacts keyed by a key derived from their node
+	 * number. Nothing here enters the MeshCore routing path. */
+	struct MtSink : mt::Sink {
+		CompanionMesh &m;
+		explicit MtSink(CompanionMesh &mesh) : m(mesh) {}
+		void onText(uint8_t channel_id, uint32_t from, uint32_t to, uint32_t id,
+			    uint32_t reply_id, const char *text, size_t len, int8_t snr_x4,
+			    uint8_t hops, uint8_t relay) override;
+		void onNodeInfo(uint32_t from, const mt::User &user) override;
+		void onPosition(uint32_t from, const mt::Position &pos) override;
+		void onDirectText(uint32_t from, uint32_t id, uint32_t reply_id, bool want_ack,
+				  const char *text, size_t len, int8_t snr_x4, uint8_t hops,
+				  uint8_t ack_hops) override;
+		void onDirectRepeat(uint32_t from, uint32_t id) override;
+		bool peerKey(uint32_t node, uint8_t key[32]) override;
+		void onAck(uint32_t from, uint32_t request_id, uint32_t error_reason) override;
+		void onAckForAck(uint32_t from, uint32_t request_id) override;
+		void onNodeInfoRequest(const mt::NodeInfoAsk &ask) override;
+		void onNakDue(const mt::Nak &nak) override;
+		void onTraceRequest(const mt::TraceAsk &ask) override;
+		void onPositionRequest(const mt::PositionAsk &ask) override;
+		void onTraceAnswer(const mt::TraceAnswer &answer) override;
+	};
+	/* The position MeshCore adverts carry. */
+	struct MtSource : MtRelayPort::Source {
+		CompanionMesh &m;
+		explicit MtSource(CompanionMesh &mesh) : m(mesh) {}
+		bool position(mt::Position &pos) override;
+	};
+	struct MtKey {
+		uint32_t node;
+		uint8_t key[PUB_KEY_SIZE];
+	};
+	static constexpr int MT_KEY_CACHE = 16;
+	mt::Bridge _mt{MtRelayPort::aesBlock};
+	MtRelayPort _mtport{*this, _mt};
+	MtSink _mt_sink{*this};
+	MtSource _mt_source{*this};
+	MtKey _mt_keys[MT_KEY_CACHE] = {};
+	uint8_t _mt_key_next = 0;
+	/* Seeds the contact keys of Meshtastic nodes; derived from our private key (mtDeriveNodeSecret). */
+	uint8_t _mt_node_secret[32] = {};
+	bool _mt_ready = false;
+	/* Text sent on a Meshtastic channel ("#mt-<name>"), kept so that hearing a node repeat the frame
+	 * can be shown to the app as a MeshCore repeat of the same message. */
+	struct MtSent {
+		uint32_t id;
+		uint32_t timestamp;
+		uint8_t channel;
+		uint8_t len;
+		uint8_t n_relays;
+		uint8_t relays[8];
+		char text[MAX_TEXT_LEN];
+	};
+	static constexpr int MT_SENT_KEEP = 3;
+	static constexpr int MT_RELAYS_KEEP = 8;
+	MtSent _mt_sent[MT_SENT_KEEP] = {};
+	uint8_t _mt_sent_next = 0;
+	/* The last direct texts we sent, so a retry of an earlier one goes out with the id of its
+	 * first try: a node drops a frame it already has by (from, id) and would show it twice. */
+	struct MtDirect {
+		uint32_t node, timestamp, id;
+	};
+	static constexpr int MT_DIRECT_KEEP = 4;
+	MtDirect _mt_direct[MT_DIRECT_KEEP] = {};
+	uint8_t _mt_direct_next = 0;
+	/* Who wrote the last texts on Meshtastic channels (ours included), by Meshtastic
+	 * packet id: a reply names its target by id in Meshtastic and by "@[name] "
+	 * in MeshCore. */
+	struct MtRecent {
+		uint32_t id;
+		char name[32];
+	};
+	static constexpr int MT_RECENT_KEEP = 8;
+	MtRecent _mt_recent[MT_RECENT_KEEP] = {};
+	uint8_t _mt_recent_next = 0;
+
+	/* The table entry behind a channel slot: the slot is named for it and holds the secret derived from that name. */
+	const mt::ChannelEntry *mtEntryOfSlot(int idx);
+	int mtSlotByName(const char *slot);
+	/* Puts the slot in the first free place, a hole left by a removal included. */
+	bool mtPlaceChannel(const char *slot, const uint8_t secret[16]);
+	/* Creates the slot of every table entry that has none. */
+	void mtReconcileChannels();
+	void mtSyncChannels();
+	void mtSetup();
+	void mtDeriveNodeSecret();
+	bool mtKeyFor(uint32_t node, uint8_t key[PUB_KEY_SIZE]);
+	/* Contacts that are Meshtastic nodes whose number ends in relay: the first one's name in out, how many. */
+	int mtNameOfRelay(uint8_t relay, char *out, size_t cap);
+	bool mtNodeOf(const ContactInfo &contact, uint32_t &node);
+	void mtUpsertContact(uint32_t node, const char *name, bool creates, bool has_pos, int32_t lat_i,
+			     int32_t lon_i);
+	int mtFirstChannel() const;
+	void mtNodeInfoTick();
+	void mtNoteText(uint32_t id, const char *name);
+	const char *mtRecentName(uint32_t id) const;
+	uint32_t mtReplyTarget(const char *text, size_t len, const char **body, size_t *body_len) const;
+	/* App commands; false when the channel or contact is not a Meshtastic one. */
+	/* reply_snr: the SNR of the frame this text answers, for a bot's reply. */
+	bool mtSendChannelText(int ch_idx, uint32_t timestamp, const char *text, size_t len, bool &sent,
+			       const int8_t *reply_snr = nullptr);
+	void mtEchoHeard(uint32_t id, uint8_t relay, float snr, float rssi);
+	/* A retry (attempt > 0 of the same timestamp) goes out with the packet id of the first try. */
+	bool mtSendDirectText(const ContactInfo &contact, uint32_t timestamp, uint8_t attempt,
+			      const char *text, size_t len, bool &sent, uint32_t &ack);
+	/* The packet id of the first try of the direct text (node, timestamp), 0 when it is not kept. */
+	uint32_t mtDirectId(uint32_t node, uint32_t timestamp) const;
+	void mtNoteDirect(uint32_t node, uint32_t timestamp, uint32_t id);
+	void mtStoreKey(uint32_t node, const uint8_t key[32]);
+	bool mtKeyInUse(uint32_t node);
+	uint32_t mtKeyUsers();
+	/* The ACK of request_id to to, with the hop limit given, in the origin window. */
+	void mtSendAck(uint32_t to, uint32_t request_id, uint8_t hop_limit);
+	/* Our NodeInfo to a node on a channel (kNoChannel: the first one), asking for
+	 * its own (name and public key) when want_response. */
+	void mtSendNodeInfoTo(uint32_t node, uint8_t channel_id, bool want_response);
+	bool mtFavouriteAsks(const ContactInfo &existing, uint8_t new_flags, uint32_t node);
+	int mtContactIndex(const ContactInfo &contact);
+	void mtForgetContact(const ContactInfo &contact);
+public:
+	/* Bump when the default channel list changes; the next boot adds what is missing. */
+	static constexpr uint8_t MT_DEFAULTS_REV = 2;
+	/* How long the app waits for the ACK of a message to a Meshtastic node. */
+	static constexpr uint32_t MT_ACK_TIMEOUT_MS = 20000;
+	/* Adds the channels of CONFIG_ZEPHTACORE_DEFAULT_CHANNELS that are not in the list. */
+	void mtAddDefaultChannels();
+	/* mt.* settings changed through the CLI, and its stats. */
+	void mtPrefsChanged();
+	const char* sendMtNodeInfo();
+	/* mt.channel.add: creates its slot; false when the app cannot hold it. */
+	bool mtChannelAdded(const char *slot);
+	/* The app is about to write slot idx. A #mt- name that carries its own secret is taken when the table
+	 * holds it (a move) or when it renames the entry of that slot; any other #mt- slot is refused: false,
+	 * nothing changed. An entry the writes leave without a slot is dropped by mtDropOrphanChannels(). */
+	bool mtSlotRewritten(int idx, const ChannelDetails &next);
+	/* Drops the entries no slot holds, once the app has stopped writing channels. */
+	void mtDropOrphanChannels();
+	/* mt.channel.remove: frees the slot of that name. */
+	void mtChannelRemoved(const char *slot);
+	/* The receiver takes Meshtastic frames while mt.enable is on. */
+	void mtApplyListen();
+	void mtFormatStats(char *reply, size_t cap) const;
+	void mtFormatNeighbours(char *reply, size_t cap, size_t page, bool recent);
+	void mtStartTrace(const char *target, char *reply, size_t cap);
+	bool mtMentionedNode(const char *target, uint32_t &node, char *reply, size_t cap);
+	void mtFormatTrace(char *reply, size_t cap) const;
+	void mtFillDashboard(struct ui_dash &d);
+private:
+#endif
 	ZephyrDataStore *_store;
 	BaseSerialInterface *_serial;
 	GetBatteryCallback _batt_cb;
 	mesh::MainBoard *_board = nullptr;
 	RadioReconfigureCallback _radio_reconfig_cb;
 	PinChangeCallback _pin_change_cb;
+	void (*_console_notice)(const char *line) = nullptr;  /* ZTC */
 
 	/* Contact dump. The bound and the v-contact's inclusion are snapshotted at
 	 * PACKET_CONTACT_START, so the dump never streams more than the total it
@@ -305,15 +492,8 @@ private:
 	uint32_t _contact_iter_lastmod;
 	uint32_t _contact_iter_since;  /* only contacts with lastmod > this */
 
-	/* Offline message queue */
-	struct QueuedFrame {
-		uint8_t len;
-		uint8_t buf[172];
-	};
-	QueuedFrame _offline_queue[OFFLINE_QUEUE_SIZE];
-	int _offline_queue_head;
-	int _offline_queue_tail;
-	int _offline_queue_count;
+	/* ZTC: Byte-sized offline message queue */
+	OfflineQueue<OFFLINE_QUEUE_BYTES, MAX_FRAME_SIZE> _offline_queue;
 	bool _sync_pending;  /* the last peeked message is not yet ACKed by the app */
 
 	struct AckEntry {
@@ -361,12 +541,11 @@ private:
 	 * onDiscoveredContact() can tell an addition or a real change (name,
 	 * type, position) from a re-advert. Set by onAdvertRecv() around the
 	 * base class call. */
-	struct AdvertPrev {
-		bool known;
-		uint8_t type;
-		int32_t gps_lat, gps_lon;
-		char name[sizeof(ContactInfo::name)];
-	} _advert_prev;
+	ContactSnapshot _advert_prev;  /* ZTC */
+	struct McNeighbours;           /* ZTC */
+	struct MtNeighbours;           /* ZTC */
+	neighbours::Table _mc_neighbours;  /* ZTC: repeaters heard with no hops, by the first 4 bytes of the key */
+	void snapshotAdvertPrev(const ContactInfo *c);  /* ZTC */
 
 	/* Forward-only: our clock stamps outgoing DMs, and peers keep per-sender
 	 * replay high-water marks. */

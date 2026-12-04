@@ -5,6 +5,7 @@
 
 #include "CompanionMesh.h"
 #include <mesh/Utils.h>
+#include <helpers/AdvertDataHelpers.h>  /* ZTC */
 #include <helpers/TxtDataHelpers.h>
 #include <string.h>
 #include <stdio.h>
@@ -54,9 +55,6 @@ CompanionMesh::CompanionMesh(mesh::Radio &radio, mesh::MillisecondClock &ms, mes
 	_contact_iter_vc = false;
 	_contact_iter_lastmod = 0;
 	_contact_iter_since = 0;
-	_offline_queue_head = 0;
-	_offline_queue_tail = 0;
-	_offline_queue_count = 0;
 	_sync_pending = false;
 	memset(_ack_table, 0, sizeof(_ack_table));
 	memset(_advert_paths, 0, sizeof(_advert_paths));
@@ -111,6 +109,10 @@ void CompanionMesh::begin()
 	 * but its private half is derived-and-dropped — never stored, never used —
 	 * and only this node can recompute it. */
 	deriveVContactKey();
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+	mtDeriveNodeSecret();  /* ZTC */
+	mtApplyListen();
+#endif
 	/* Stamp lastmod only if a time source already ran (hardware RTC restore
 	 * happens before begin()). Otherwise stay deferred (lastmod = 0) until
 	 * vcontactClockSynced() — an advert stamped now would show as 1970. */
@@ -246,6 +248,9 @@ void CompanionMesh::loop()
 {
 	BaseChatMesh::loop();
 	drainPendingChannelInfos();
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+	mtNodeInfoTick();  /* ZTC */
+#endif
 
 	/* Check for pending lazy contact/channel writes */
 	int64_t now = _ms->getMillis();
@@ -296,6 +301,11 @@ void CompanionMesh::markChannelsDirty()
 	/* Channels import arrives as a burst of CMD_SET_CHANNEL writes.
 	 * Keep pushing the flush deadline so we save once after the burst. */
 	_dirty_channels_expiry = _ms->getMillis() + LAZY_WRITE_DELAY_MS;
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+	if (_mt_ready) {  /* ZTC */
+		mtSyncChannels();
+	}
+#endif
 }
 
 void CompanionMesh::flushDirtyContacts()
@@ -310,6 +320,9 @@ void CompanionMesh::flushDirtyContacts()
 void CompanionMesh::flushDirtyChannels()
 {
 	if (_dirty_channels_expiry) {
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+		mtDropOrphanChannels();  /* ZTC */
+#endif
 		LOG_INF("flushDirtyChannels: saving channels (lazy write)");
 		_store->saveChannels(this);
 		_dirty_channels_expiry = 0;
@@ -438,52 +451,36 @@ void CompanionMesh::drainPendingChannelInfos()
 
 void CompanionMesh::addToOfflineQueue(const uint8_t *data, size_t len)
 {
-	LOG_DBG("addToOfflineQueue: len=%u type=0x%02x count_before=%d", (unsigned)len, data[0], _offline_queue_count);
-	if (_offline_queue_count >= OFFLINE_QUEUE_SIZE) {
-		// Queue full - try to drop oldest channel message first
-		int pos = _offline_queue_head;
-		for (int i = 0; i < _offline_queue_count; i++) {
-			int idx = (pos + i) % OFFLINE_QUEUE_SIZE;
-			if (isChannelMessage(_offline_queue[idx].buf)) {
-				// Found a channel message, remove it
-				for (int j = i; j < _offline_queue_count - 1; j++) {
-					int from = (_offline_queue_head + j + 1) % OFFLINE_QUEUE_SIZE;
-					int to = (_offline_queue_head + j) % OFFLINE_QUEUE_SIZE;
-					_offline_queue[to] = _offline_queue[from];
-				}
-				_offline_queue_tail = (_offline_queue_tail - 1 + OFFLINE_QUEUE_SIZE) % OFFLINE_QUEUE_SIZE;
-				_offline_queue_count--;
-				break;
-			}
-		}
-		// If still full (no channel messages found), drop oldest
-		if (_offline_queue_count >= OFFLINE_QUEUE_SIZE) {
-			_offline_queue_head = (_offline_queue_head + 1) % OFFLINE_QUEUE_SIZE;
-			_offline_queue_count--;
-		}
+	/* ZTC: byte-sized offline queue */
+	bool head_dropped;
+
+	LOG_DBG("addToOfflineQueue: len=%u type=0x%02x count_before=%d", (unsigned)len, data[0],
+		_offline_queue.count());
+	/* Full: the oldest channel messages make room, as upstream. When they cannot,
+	 * the new frame is dropped, never one the app has not been sent yet. */
+	switch (_offline_queue.push(data, len, isChannelMessage, &head_dropped)) {
+	case OfflineQueue<OFFLINE_QUEUE_BYTES, MAX_FRAME_SIZE>::Push::DROPPED_NEW:
+		LOG_WRN("offline queue full, dropped new frame type=0x%02x", data[0]);
+		return;
+	default:
+		break;
 	}
-	QueuedFrame *f = &_offline_queue[_offline_queue_tail];
-	f->len = (len > sizeof(f->buf)) ? sizeof(f->buf) : len;
-	memcpy(f->buf, data, f->len);
-	_offline_queue_tail = (_offline_queue_tail + 1) % OFFLINE_QUEUE_SIZE;
-	_offline_queue_count++;
-	LOG_DBG("addToOfflineQueue: count_after=%d", _offline_queue_count);
+	if (head_dropped) {
+		/* The frame the app is receiving left: the confirm the next sync request
+		 * would send has nothing left to advance. */
+		_sync_pending = false;
+	}
+	LOG_DBG("addToOfflineQueue: count_after=%d", _offline_queue.count());
 }
 
 bool CompanionMesh::peekOfflineMessage(uint8_t *dest, size_t &len)
 {
-	if (_offline_queue_count == 0) return false;
-	QueuedFrame *f = &_offline_queue[_offline_queue_head];
-	len = f->len;
-	memcpy(dest, f->buf, len);
-	return true;  /* head NOT advanced — message stays in queue */
+	return _offline_queue.peek(dest, len);  /* the frame stays queued until confirmed */
 }
 
 void CompanionMesh::confirmOfflineMessage()
 {
-	if (_offline_queue_count == 0) return;
-	_offline_queue_head = (_offline_queue_head + 1) % OFFLINE_QUEUE_SIZE;
-	_offline_queue_count--;
+	_offline_queue.pop();
 }
 
 /* How long CMD_APP_START may suppress v-contact notice prompts: just the
@@ -518,7 +515,7 @@ bool CompanionMesh::vcontactMsgWaitHeld()
 void CompanionMesh::pushMsgWaiting()
 {
 	_last_msgwait_ms = _ms->getMillis();
-	LOG_INF("msgwait: prompting app, %d queued", _offline_queue_count);
+	LOG_INF("msgwait: prompting app, %d queued", _offline_queue.count());
 	sendPush(PUSH_CODE_MSG_WAITING);
 }
 
@@ -528,7 +525,7 @@ void CompanionMesh::pushMsgWaiting()
 
 void CompanionMesh::msgWaitingWatchdog()
 {
-	if (_offline_queue_count == 0) {
+	if (_offline_queue.count() == 0) {
 		return;
 	}
 	/* Inside the initial-sync window or a live contact dump — the sync itself
@@ -546,7 +543,7 @@ void CompanionMesh::msgWaitingWatchdog()
 		return;
 	}
 	LOG_WRN("msgwait watchdog: %d queued, app quiet for %ds, re-prompting",
-		_offline_queue_count, (int)((now - last) / 1000));
+		_offline_queue.count(), (int)((now - last) / 1000));
 	pushMsgWaiting();
 }
 
@@ -683,13 +680,76 @@ bool CompanionMesh::putBlobByKey(const uint8_t key[], int key_len, const uint8_t
 	return _store->putBlobByKey(key, key_len, src_buf, len);
 }
 
+/* ZTC: 4-byte key for MC neighbours table */
+static uint32_t neighbourKey(const uint8_t pub_key[PUB_KEY_SIZE])
+{
+	return ((uint32_t)pub_key[0] << 24) | ((uint32_t)pub_key[1] << 16) | ((uint32_t)pub_key[2] << 8) | pub_key[3];
+}
+
 /* Snapshot the contact record before the base class updates it, for the
  * dirty decision in onDiscoveredContact(). */
 void CompanionMesh::onAdvertRecv(mesh::Packet *packet, const mesh::Identity &id, uint32_t timestamp,
 				 const uint8_t *app_data, size_t app_data_len)
 {
-	const ContactInfo *c = lookupContactByPubKey(id.pub_key, PUB_KEY_SIZE);
+	snapshotAdvertPrev(lookupContactByPubKey(id.pub_key, PUB_KEY_SIZE));
+	BaseChatMesh::onAdvertRecv(packet, id, timestamp, app_data, app_data_len);
+	_advert_prev.known = false;
+	/* ZTC: record zero-hop repeater adverts for mc.neighbors / dashboard. */
+	AdvertDataParser parser(app_data, app_data_len);
+	if (packet->getPathHashCount() == 0 && parser.isValid() && parser.getType() == ADV_TYPE_REPEATER) {
+		_mc_neighbours.note(neighbourKey(id.pub_key), (int8_t)(packet->getSNR() * 4),
+				    (uint32_t)(k_uptime_get() / 1000));
+	}
+}
 
+struct CompanionMesh::McNeighbours : public neighbours::TableList {
+	McNeighbours(const neighbours::Table &t, uint32_t now, CompanionMesh &mesh)
+		: TableList(t, now), _mesh(mesh) {}
+
+protected:
+	void label(const neighbours::Entry &e, neighbours::Row &r) const override
+	{
+		const uint8_t prefix[4] = {(uint8_t)(e.id >> 24), (uint8_t)(e.id >> 16), (uint8_t)(e.id >> 8), (uint8_t)e.id};
+		ContactInfo *c = _mesh.lookupContactByPubKey(prefix, sizeof(prefix));
+
+		if (c && c->name[0]) {
+			neighbours::setRowName(r, c->name);
+		} else {
+			mesh::Utils::toHex(r.name, prefix, sizeof(prefix));
+		}
+	}
+
+private:
+	CompanionMesh &_mesh;
+};
+
+void CompanionMesh::formatMcNeighbours(char *reply, size_t cap, size_t page, bool recent)
+{
+	neighbours::format(reply, cap, "MeshCore neighbors",
+			   McNeighbours(_mc_neighbours, (uint32_t)(k_uptime_get() / 1000), *this), page, recent);
+}
+
+void CompanionMesh::fillDashboardSides(struct ui_dash &d)
+{
+	neighbours::Row rows[UI_DASH_NODES] = {};
+	const size_t total = neighbours::top(
+		McNeighbours(_mc_neighbours, (uint32_t)(k_uptime_get() / 1000), *this), rows, UI_DASH_NODES);
+	const size_t n = total < UI_DASH_NODES ? total : UI_DASH_NODES;
+
+	d.mc_n_total = (uint8_t)total;
+
+	for (size_t i = 0; i < n; i++) {
+		snprintf(d.mc_n[i].name, sizeof(d.mc_n[i].name), "%.*s", (int)sizeof(d.mc_n[i].name) - 1, rows[i].name);
+		d.mc_n[i].snr_x4 = rows[i].snr_x4;
+		d.mc_n[i].age_s = rows[i].age_s;
+	}
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+	mtFillDashboard(d);
+#endif
+}
+
+void CompanionMesh::snapshotAdvertPrev(const ContactInfo *c)
+{
 	_advert_prev.known = c && c->type != ADV_TYPE_NONE;
 	if (_advert_prev.known) {
 		_advert_prev.type = c->type;
@@ -697,8 +757,6 @@ void CompanionMesh::onAdvertRecv(mesh::Packet *packet, const mesh::Identity &id,
 		_advert_prev.gps_lon = c->gps_lon;
 		memcpy(_advert_prev.name, c->name, sizeof(_advert_prev.name));
 	}
-	BaseChatMesh::onAdvertRecv(packet, id, timestamp, app_data, app_data_len);
-	_advert_prev.known = false;
 }
 
 /* BaseChatMesh virtual implementations */
@@ -711,14 +769,7 @@ void CompanionMesh::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8
 	 * nothing to write. Otherwise an addition or a changed name, type or position
 	 * flushes on the short deadline, a bare re-advert on the long one. */
 	if (!is_new) {
-		bool substantive = !_advert_prev.known ||
-				   _advert_prev.type != contact.type ||
-				   _advert_prev.gps_lat != contact.gps_lat ||
-				   _advert_prev.gps_lon != contact.gps_lon ||
-				   strncmp(_advert_prev.name, contact.name,
-					   sizeof(_advert_prev.name)) != 0;
-
-		markContactsDirty(substantive);
+		markContactsDirty(contactChangedSubstantively(_advert_prev, contact));  /* ZTC */
 	}
 
 	// Update advert path table
@@ -803,7 +854,7 @@ void CompanionMesh::onMessageRecv(const ContactInfo &contact, mesh::Packet *pkt,
 	queueMessage(contact, TXT_TYPE_PLAIN, pkt, sender_timestamp, nullptr, 0, text);
 	pushMsgWaiting();
 #if ZEPHCORE_HAS_UI_TASK
-	notify_contact_msg_ui(contact, pkt, text, _offline_queue_count);
+	notify_contact_msg_ui(contact, pkt, text, _offline_queue.count());
 #endif
 }
 
@@ -973,6 +1024,12 @@ void CompanionMesh::onCLICommandRecv(const ContactInfo &contact, mesh::Packet *p
 {
 	markConnectionActive(contact);  // in case this is from a server, and we have a connection
 	if (contact.isRemoteCLIAllowed()) {
+		/* ZTC: A real sender never stamps 0, and handleCommand reads that as the
+		 * local console (privileged commands) with replyCap(0) sizing the
+		 * reply past onPeerDataRecv's temp[166]. Drop it unexecuted. */
+		if (sender_timestamp == 0) {
+			return;
+		}
 		if (!handleCommand(text, sender_timestamp, reply)) {
 			strcat(reply, "Unknown command");  // reply may have cmd prefix from 'text'
 		}
@@ -1055,7 +1112,7 @@ void CompanionMesh::onSignedMessageRecv(const ContactInfo &contact, mesh::Packet
 	queueMessage(contact, TXT_TYPE_SIGNED_PLAIN, pkt, sender_timestamp, sender_prefix, 4, text);
 	pushMsgWaiting();
 #if ZEPHCORE_HAS_UI_TASK
-	notify_contact_msg_ui(contact, pkt, text, _offline_queue_count);
+	notify_contact_msg_ui(contact, pkt, text, _offline_queue.count());
 #endif
 }
 
@@ -1082,6 +1139,12 @@ void CompanionMesh::onSendTimeout()
 void CompanionMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt,
 	uint32_t timestamp, const char *text)
 {
+	deliverChannelMessage(findChannelIdx(channel), pkt, timestamp, text);  /* ZTC */
+}
+
+void CompanionMesh::deliverChannelMessage(uint8_t channel_idx, mesh::Packet *pkt,
+	uint32_t timestamp, const char *text)
+{
 	LOG_INF("onChannelMessageRecv: timestamp=%u text='%s'", timestamp, text);
 
 	// Build incoming channel message frame
@@ -1099,8 +1162,6 @@ void CompanionMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh
 		frame[i++] = PACKET_CHANNEL_MSG_RECV;
 	}
 
-	// channel index
-	uint8_t channel_idx = findChannelIdx(channel);
 	frame[i++] = channel_idx;
 
 	uint8_t path_len = (pkt && pkt->isRouteFlood()) ? pkt->path_len : OUT_PATH_UNKNOWN;
@@ -1130,10 +1191,81 @@ void CompanionMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh
 		const char *ch_name = "";
 		if (getChannel(channel_idx, ch)) ch_name = ch.name;
 		ui_notify_channel_msg(
-			ch_name, text, timestamp, path_len, (uint16_t)_offline_queue_count
+			ch_name, text, timestamp, path_len, (uint16_t)_offline_queue.count()
 		);
 	}
 #endif
+	/* ZTC: Ping bot reply on #pong */
+	ChannelDetails ch;
+	if (pkt && prefs.ping.mc.enable && getChannel(channel_idx, ch) && strcmp(ch.name, PING_MC_CHANNEL) == 0) {
+		const uint8_t hops = pkt->getPathHashCount();
+		const ping::Heard heard = {hops, pkt->_snr, (int16_t)_radio->getLastRSSI(),
+					   {pkt->path, pkt->getPathHashSize(), hops}};
+
+		pingReply(ping::PROTO_MC, channel_idx, ch, heard, text);
+	}
+}
+
+/* ZTC: The ping bot's answer goes out the way the app's own channel text does, and the app is shown it as a message from this node. */
+void CompanionMesh::pingReply(ping::Protocol w, uint8_t channel_idx, ChannelDetails &ch,
+			      const ping::Heard &heard, const char *text)
+{
+	char out[MAX_TEXT_LEN + 1];
+	ping::Counters &counters = ping::countersOf(_ping_stats, w);
+	size_t n = ping::reply(prefs.ping, counters, w, text, heard, pingName, this,
+			       out, sizeof(out) - 32, &_ping_limit[w], getRTCClock()->getCurrentTime());
+
+	if (n == 0) {
+		return;
+	}
+	const uint32_t ts = getRTCClock()->getCurrentTimeUnique();
+	bool sent;
+
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+	if (w == ping::PROTO_MT) {
+		bool mt_sent = false;
+
+		sent = mtSendChannelText(channel_idx, ts, out, n, mt_sent, &heard.snr_x4) && mt_sent;
+	} else
+#endif
+	{
+		_flood_is_reply = true;
+		sent = sendGroupMessage(ts, ch.channel, prefs.node_name, out, n);
+		_flood_is_reply = false;
+	}
+	if (!sent) {
+		ping::unsent(counters);
+		return;
+	}
+	char shown[sizeof(prefs.node_name) + sizeof(out) + 2];
+
+	snprintf(shown, sizeof(shown), "%s: %s", prefs.node_name, out);
+	deliverChannelMessage(channel_idx, nullptr, ts, shown);
+}
+
+/* ZTC: A repeater of that hash among the contacts (MeshCore), or a Meshtastic node ending in that byte. */
+int CompanionMesh::pingName(void *ctx, ping::Protocol w, const uint8_t *hash, uint8_t size, char *out, size_t cap)
+{
+	CompanionMesh &m = *(CompanionMesh *)ctx;
+	int found = 0;
+
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+	if (w == ping::PROTO_MT) {
+		return m.mtNameOfRelay(hash[0], out, cap);
+	}
+#else
+	(void)w;
+#endif
+	ContactInfo c;
+
+	for (int i = 0; i < m.getNumContacts(); i++) {
+		if (m.getContactByIdx(i, c) && c.type == ADV_TYPE_REPEATER && memcmp(c.id.pub_key, hash, size) == 0) {
+			if (found++ == 0) {
+				snprintf(out, cap, "%s", c.name);
+			}
+		}
+	}
+	return found > 1 ? 2 : found;
 }
 
 void CompanionMesh::onChannelDataRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt,
@@ -1250,11 +1382,17 @@ uint8_t CompanionMesh::onContactRequest(const ContactInfo &contact, uint32_t sen
 void CompanionMesh::logRx(mesh::Packet *pkt, int len, float score)
 {
 	packet_log_rx(getLogDateTime(), pkt, _radio->getLastRSSI(), score, _radio->getEstAirtimeFor(len));
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+	_mtport.noteAirtime((uint32_t)_ms->getMillis());  /* ZTC */
+#endif
 }
 
 void CompanionMesh::logTx(mesh::Packet *pkt, int)
 {
 	packet_log_tx(getLogDateTime(), pkt);
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+	_mtport.noteAirtime((uint32_t)_ms->getMillis());  /* ZTC */
+#endif
 #if ZEPHCORE_HAS_UI_TASK
 	ui_notify_packet_sent();
 #endif
@@ -1367,14 +1505,19 @@ void CompanionMesh::onContactResponse(const ContactInfo &contact, const uint8_t 
 	if (len > 4 && tag == _pending_telemetry) {
 		_pending_telemetry = 0;
 
-		uint8_t rsp[128];
+		/* ZTC: The whole record or nothing: the app parses one LPP blob, so a
+		 * clipped one loses its tail. Fits a MAX_FRAME_SIZE frame. */
+		uint8_t rsp[MAX_FRAME_SIZE];
 		int i = 0;
 		rsp[i++] = PUSH_CODE_TELEMETRY_RESPONSE;
 		rsp[i++] = 0;  // reserved
 		memcpy(&rsp[i], contact.id.pub_key, 6);
 		i += 6;
 		int data_len = len - 4;
-		if (data_len > (int)sizeof(rsp) - i) data_len = sizeof(rsp) - i;
+		if (data_len > (int)sizeof(rsp) - i) {
+			LOG_WRN("telemetry response too long: %d > %d", data_len, (int)sizeof(rsp) - i);
+			return;
+		}
 		memcpy(&rsp[i], &data[4], data_len);
 		i += data_len;
 		sendPush(rsp[0], &rsp[1], i - 1);
@@ -1811,7 +1954,7 @@ bool CompanionMesh::handleCmdAppStart(const uint8_t *data, size_t len)
 		writeErrFrame(ERR_ILLEGAL_ARG);
 		return true;
 	}
-	LOG_INF("CMD_APP_START: session reset, %d queued", _offline_queue_count);
+	LOG_INF("CMD_APP_START: session reset, %d queued", _offline_queue.count());  /* ZTC */
 	// Reset per-session state: APP_START is the session reset for a transport
 	// with no disconnect event. Drops a stale contact iteration, a half-finished
 	// message sync and an abandoned sign buffer. Idempotent.
@@ -1938,6 +2081,21 @@ bool CompanionMesh::handleCmdSendTxtMsg(const uint8_t *data, size_t len)
 			pub_key_prefix[3], pub_key_prefix[4], pub_key_prefix[5]);
 
 		ContactInfo *contact = lookupContactByPubKey(pub_key_prefix, 6);
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+		/* ZTC: route direct text to Meshtastic contacts */
+		bool mt_sent = false;
+		uint32_t mt_ack = 0;
+
+		if (contact && txt_type == TXT_TYPE_PLAIN &&
+		    mtSendDirectText(*contact, msg_timestamp, attempt, text, text_len, mt_sent, mt_ack)) {
+			if (mt_sent) {
+				sendPacketSent(MSG_SEND_SENT_FLOOD, mt_ack, MT_ACK_TIMEOUT_MS);
+			} else {
+				writeErrFrame(ERR_BAD_STATE);
+			}
+			return true;
+		}
+#endif
 		if (contact && (txt_type == TXT_TYPE_PLAIN || txt_type == TXT_TYPE_CLI_DATA ||
 				txt_type == TXT_TYPE_CLI_COMMAND)) {
 			LOG_DBG("CMD_SEND_TXT_MSG: contact='%s' text='%s' text_len=%u", contact->name, text, (unsigned)text_len);
@@ -2008,6 +2166,19 @@ bool CompanionMesh::handleCmdSendChannelTxtMsg(const uint8_t *data, size_t len)
 		} else {
 			ChannelDetails ch;
 			if (getChannel(ch_idx, ch)) {
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+				/* ZTC: route #mt- channel messages to Meshtastic */
+				bool mt_sent = false;
+
+				if (mtSendChannelText(ch_idx, msg_timestamp, text, text_len, mt_sent)) {
+					if (mt_sent) {
+						writeOKFrame();
+					} else {
+						writeErrFrame(ERR_BAD_STATE);
+					}
+					return true;
+				}
+#endif
 				if (sendGroupMessage(msg_timestamp, ch.channel, prefs.node_name, text, text_len)) {
 					writeOKFrame();
 				} else {
@@ -2134,6 +2305,9 @@ bool CompanionMesh::handleCmdSetAdvertName(const uint8_t *data, size_t len)
 #endif
 		/* v-contact name tracks the node name — update the app's copy. */
 		vcontactPushAdvert();
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+		mtPrefsChanged();  /* ZTC */
+#endif
 	}
 	writeOKFrame();
 	return true;
@@ -2264,6 +2438,19 @@ bool CompanionMesh::handleCmdAddUpdateContact(const uint8_t *data, size_t len)
 		}
 		c.sync_since = 0;
 		c.shared_secret_valid = false;
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+		/* ZTC: preserve Meshtastic sync_since node number and ask favourite for NodeInfo */
+		uint32_t mt_node = 0;
+		bool mt_known = existing && mtNodeOf(*existing, mt_node);
+
+		/* The app does not carry sync_since: keep the node number of a
+		 * Meshtastic contact or an edit would turn it into a MeshCore one. */
+		if (mt_known) {
+			c.sync_since = mt_node;
+		}
+		/* Marking a Meshtastic node a favourite asks it, once, for its NodeInfo. */
+		bool mt_asks = mt_known && mtFavouriteAsks(*existing, c.flags, mt_node);
+#endif
 		/* The stored advert timestamp is the replay guard of adverts: the app
 		 * may raise it, never lower it. */
 		if (existing && existing->last_advert_timestamp > c.last_advert_timestamp) {
@@ -2275,6 +2462,11 @@ bool CompanionMesh::handleCmdAddUpdateContact(const uint8_t *data, size_t len)
 			*existing = c;
 			markContactsDirty();
 			writeOKFrame();
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+			if (mt_asks) {  /* ZTC */
+				mtSendNodeInfoTo(mt_node, mt::kNoChannel, true);
+			}
+#endif
 		} else if (addContact(c)) {
 			markContactsDirty();
 			writeOKFrame();
@@ -2291,6 +2483,11 @@ bool CompanionMesh::handleCmdRemoveContact(const uint8_t *data, size_t len)
 {
 	if (len >= 1 + PUB_KEY_SIZE) {
 		ContactInfo *c = lookupContactByPubKey(&data[1], PUB_KEY_SIZE);
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+		if (c) {  /* ZTC */
+			mtForgetContact(*c);
+		}
+#endif
 		if (c && removeContact(*c)) {
 			_store->deleteBlobByKey(&data[1], PUB_KEY_SIZE);
 			markContactsDirty();
@@ -2348,7 +2545,8 @@ bool CompanionMesh::handleCmdExportContact(const uint8_t *data, size_t len)
 		}
 		if (pkt) {
 			pkt->header |= ROUTE_TYPE_FLOOD;
-			uint8_t rsp[128];
+			/* ZTC: Self advert has 0 path bytes <= 135 B <= MAX_FRAME_SIZE (176). */
+			uint8_t rsp[MAX_FRAME_SIZE + 1];
 			rsp[0] = PACKET_EXPORT_CONTACT;
 			uint8_t out_len = pkt->writeTo(&rsp[1]);
 			releasePacket(pkt);
@@ -2360,7 +2558,8 @@ bool CompanionMesh::handleCmdExportContact(const uint8_t *data, size_t len)
 		// Export specific contact by pubkey
 		ContactInfo *c = lookupContactByPubKey(&data[1], PUB_KEY_SIZE);
 		if (c) {
-			uint8_t rsp[128];
+			/* ZTC: getBlobByKey() caps stored adverts at 166 B <= MAX_FRAME_SIZE (176). */
+			uint8_t rsp[MAX_FRAME_SIZE + 1];
 			rsp[0] = PACKET_EXPORT_CONTACT;
 			uint8_t export_len = exportContact(*c, &rsp[1]);
 			if (export_len > 0) {
@@ -2394,19 +2593,19 @@ bool CompanionMesh::handleCmdImportContact(const uint8_t *data, size_t len)
 bool CompanionMesh::handleCmdSyncNextMessage(const uint8_t *data, size_t len)
 {
 	LOG_DBG("CMD_SYNC_NEXT_MESSAGE: queue_count=%d pending=%d",
-		_offline_queue_count, _sync_pending);
+		_offline_queue.count(), _sync_pending);
 
 	/* The app is draining — hold the watchdog off for another window. */
 	_last_sync_req_ms = _ms->getMillis();
 	LOG_INF("msgwait: app asked for next msg, %d queued",
-		_offline_queue_count);
+		_offline_queue.count());
 
 	/* Phone asking for next = implicit ACK for the previously-peeked message */
 	if (_sync_pending) {
 		confirmOfflineMessage();
 		_sync_pending = false;
 #if ZEPHCORE_HAS_UI_TASK
-		ui_set_msg_count((uint16_t)_offline_queue_count);
+		ui_set_msg_count((uint16_t)_offline_queue.count());
 #endif
 	}
 
@@ -2437,7 +2636,7 @@ bool CompanionMesh::handleCmdSyncNextMessage(const uint8_t *data, size_t len)
 		 * after the last peek, prompt for it now. */
 		_vcontact_hold_msgwait = false;
 		_vcontact_hold_expiry = 0;
-		if (_offline_queue_count > 0) {
+		if (_offline_queue.count() > 0) {
 			pushMsgWaiting();
 		}
 	}
@@ -2637,6 +2836,9 @@ bool CompanionMesh::handleCmdImportPrivateKey(const uint8_t *data, size_t len)
 				if (vc_was_enabled) vcontactPushDeleted();
 				self_id = new_identity;
 				deriveVContactKey();
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+				mtDeriveNodeSecret();  /* ZTC */
+#endif
 				/* New identity → old advert timestamp is meaningless. Clear
 				 * it so vcontactPushAdvert() re-activates cleanly: with a
 				 * valid clock it stamps + emits now; without one it defers
@@ -2968,6 +3170,12 @@ bool CompanionMesh::handleCmdSetChannel(const uint8_t *data, size_t len)
 		// Copy 16-byte secret, zero upper 16 bytes
 		memset(ch.channel.secret, 0, sizeof(ch.channel.secret));
 		memcpy(ch.channel.secret, &data[2 + 32], 16);
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+		if (!mtSlotRewritten(data[1], ch)) {  /* ZTC */
+			writeErrFrame(ERR_ILLEGAL_ARG);  /* a Meshtastic channel is added with mt.channel.add */
+			return true;
+		}
+#endif
 		// setChannel computes the hash based on whether upper 16 bytes are zero
 		if (setChannel(data[1], ch)) {
 			markChannelsDirty();

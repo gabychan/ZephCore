@@ -87,6 +87,9 @@ public:
 	int formatLbtStats(char* buf, int cap) override {
 		return _mesh.formatLbtStatus(buf, cap);
 	}
+	int formatTxStallStatus(char* buf, int cap) override {  /* ZTC */
+		return _mesh.formatTxStalls(buf, cap);
+	}
 	void applyCadPrefs() override {
 		_radio.setCadParams(_mesh.prefs.cad_auto != 0,
 					_mesh.prefs.cad_offset,
@@ -147,6 +150,30 @@ public:
 	MeshTimeSync* getMeshTimeSync() override {
 		return _mesh.getMeshTimeSync();
 	}
+
+	/* ZTC: ping bot, Meshtastic, MeshCore neighbours, and info/stats */
+	ping::Stats* pingStats() override { return _mesh.pingStats(); }
+
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+	/* mt.*: the node has no channel of its own, so channel and telemetry do not apply. */
+	void onMtPrefsChanged() override { _mesh.mtPrefsChanged(); }
+	const char* sendMtNodeInfo() override { return _mesh.sendMtNodeInfo(); }
+	bool onMtChannelAdded(const char* slot) override { return _mesh.mtChannelAdded(slot); }
+	void onMtChannelRemoved(const char* slot) override { _mesh.mtChannelRemoved(slot); }
+	void formatMtStatsReply(char* reply, size_t cap) override { _mesh.mtFormatStats(reply, cap); }
+	void formatMtNeighbours(char* reply, size_t cap, size_t page, bool recent) override { _mesh.mtFormatNeighbours(reply, cap, page, recent); }
+	void startMtTrace(const char* target, char* reply, size_t cap) override { _mesh.mtStartTrace(target, reply, cap); }
+	void formatMtTrace(char* reply, size_t cap) override { _mesh.mtFormatTrace(reply, cap); }
+#endif
+	void formatMcNeighbours(char* reply, size_t cap, size_t page, bool recent) override { _mesh.formatMcNeighbours(reply, cap, page, recent); }
+
+	void fillZInfo(zinfo::Info& info) override {
+		info.flash_used_kb = _store.getStorageUsedKb();
+		info.flash_total_kb = _store.getStorageTotalKb();
+		info.contacts = (uint16_t)_mesh.getNumContacts();
+		info.max_contacts = MAX_CONTACTS;
+	}
+	void fillZStats(zinfo::Stats& s) override { zinfo::fillStats(s, _radio, _mesh, _pool); }
 
 	/* stats-core / stats-radio / stats-packets, as the repeater prints them. */
 	void formatStatsReply(char* reply) override {

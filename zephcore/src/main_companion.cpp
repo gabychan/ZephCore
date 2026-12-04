@@ -64,6 +64,7 @@ LOG_MODULE_REGISTER(zephcore_main, CONFIG_ZEPHCORE_MAIN_LOG_LEVEL);
 #ifdef ZEPHCORE_LORA
 #include <app/CompanionMesh.h>
 #include <helpers/CommonCLI.h>
+#include <helpers/ZCommand.h>  /* ZTC */
 #include <helpers/pm_sleep_guard.h>
 #include <helpers/StatsFormatHelper.h>
 #include <app/CompanionCLI.h>
@@ -694,16 +695,16 @@ static void power_policy_tick(void)
 static bool handle_vcontact_cli(const char *line, char *reply)
 {
 	if (strcmp(line, "help") == 0 || strcmp(line, "?") == 0) {
-		/* There is no global help: list the companion extras only. */
+		/* ZTC: Short: the whole reply must fit one companion frame. */
 		strcpy(reply,
-		/* Short: the whole reply must fit one companion frame (the
-		 * padded table this replaced lost its last line). */
-		       "Companion extras (get|set):\r\n"
+		       "get/set:\r\n"
 #if ZEPHCORE_HAS_AUTO_SHUTDOWN
-		       " autoshutdown <mV>, 0 = off\r\n"
+		       " autoshutdown <mV>|0\r\n"
 #endif
 		       " v.contact on|off\r\n"
 		       " v.batteryalert <mV>|0|default");
+		zcmd::appendGroups(reply, CLI_REPLY_SIZE, strlen(reply), "\r\n",
+				   IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC));
 		return true;
 	}
 	if (strcmp(line, "get v.contact") == 0) {
@@ -822,6 +823,17 @@ static void companion_cli_run(const char *line)
 	zephcore_usb_companion_write_text("\r\n", 2);
 }
 
+/* ZTC: A line nobody asked for, on a text console session only: never inside an app's frames. */
+static void companion_console_notice(const char *line)
+{
+	if (!zephcore_usb_companion_is_text_session()) {
+		return;
+	}
+	zephcore_usb_companion_write_text("\r\n  -> ", 7);
+	zephcore_usb_companion_write_text(line, strlen(line));
+	zephcore_usb_companion_write_text("\r\n", 2);
+}
+
 /* USB adapter callback (sysworkq): queue the line for companion_cli_run(). */
 static void companion_cli_dispatch(const char *line)
 {
@@ -930,6 +942,10 @@ static void bt_ready(int err)
 int main(void)
 {
 	zephyr_board.clearBootloaderMagic();
+
+	/* ZTC: Before anything registers a callback that posts to it: k_event_init()
+	 * clears the pending bits, so a post in the boot window would be lost. */
+	k_event_init(&mesh_events);
 
 	/* USB up first so the host can enumerate; wait up to 1 s for the port to
 	 * open (DTR), else the banner is buffered for a later attach. */
@@ -1057,6 +1073,28 @@ int main(void)
 		data_store.saveChannels(&companion_mesh);
 		LOG_INF("Added default Public channel");
 	}
+
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+	/* ZTC: The first boot on a firmware with a new defaults revision adds the
+	 * default channels that are missing; later boots leave the list as is. */
+	{
+		if (companion_mesh.prefs.mt.defaults_rev == 0) {
+			companion_mesh.prefs.mt.defaults_rev = data_store.loadLegacyMtDefaultsRev();
+			if (companion_mesh.prefs.mt.defaults_rev != 0) {
+				data_store.savePrefs(companion_mesh.prefs);
+				data_store.removeLegacyMtDefaultsRev();
+			}
+		}
+		if (companion_mesh.prefs.mt.defaults_rev != CompanionMesh::MT_DEFAULTS_REV) {
+			companion_mesh.mtAddDefaultChannels();
+			companion_mesh.prefs.mt.defaults_rev = CompanionMesh::MT_DEFAULTS_REV;
+			data_store.savePrefs(companion_mesh.prefs);
+			data_store.saveChannels(&companion_mesh);
+			LOG_INF("Added missing default channels (revision %u)",
+				CompanionMesh::MT_DEFAULTS_REV);
+		}
+	}
+#endif
 
 	/* First boot generates the identity (ZephyrRNG::generateFirstBootIdentity). */
 	mesh::LocalIdentity self_identity;
@@ -1195,8 +1233,6 @@ int main(void)
 	/* ADC multiplier override (0 = devicetree default) */
 	zephyr_board.setAdcMultiplier(companion_mesh.prefs.adc_multiplier);
 
-	k_event_init(&mesh_events);
-
 	ui_mesh_actions_init(&mesh_events, MESH_EVENT_UI_ACTION,
 			     &companion_mesh, &data_store,
 			     &lora_radio, &zephyr_board, &rtc_clock);
@@ -1215,6 +1251,7 @@ int main(void)
 	zephcore_usb_companion_init(&link_cbs);
 	/* The text CLI starts when the first byte is not '<'. */
 	zephcore_usb_companion_set_cli_line_cb(companion_cli_dispatch);
+	companion_mesh.setConsoleNotice(companion_console_notice);  /* ZTC */
 	interface_manager.addInterface(InterfaceType::USB, &usb_interface);
 #endif
 #if IS_ENABLED(CONFIG_ZEPHCORE_TRANSPORT_TCP)
