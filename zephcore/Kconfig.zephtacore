@@ -72,11 +72,11 @@ config ZEPHCORE_REPEATER_ROOM
 
 config ZEPHTACORE_RESCUE_COPY
 	def_bool y
-	depends on SETTINGS_NVS && (ZEPHCORE_ROLE_REPEATER || ZEPHCORE_ROLE_ROOM_SERVER || ZEPHCORE_ROLE_FORWARDER)
+	depends on SETTINGS_NVS && (ZEPHCORE_ROLE_REPEATER || ZEPHCORE_ROLE_ROOM_SERVER)
 	help
 	  Zephtacore: a repeater or room server keeps a copy of its identity,
 	  preferences and regions in the settings NVS and puts back a file that
-	  is lost (ADR 0021).
+	  is lost (ztc ADR 0021).
 
 config ZEPHCORE_BATTERY_WAKE
 	bool

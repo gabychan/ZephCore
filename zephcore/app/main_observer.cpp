@@ -479,6 +479,7 @@ int main(void)
 	k_timer_start(&status_timer, K_SECONDS(300), K_SECONDS(300));
 
 	LOG_INF("Observer event loop running");
+	k_event_post(&mesh_events, MESH_EVENT_MAINTENANCE);  // ZTC: first maintenance pass now, not at the first event
 
 	/* ========== Event loop ========== */
 	for (;;) {
