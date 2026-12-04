@@ -470,7 +470,9 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, const char* command, ch
 	} else if (memcmp(command, "clock sync", 10) == 0) {
 		uint32_t curr = getRTCClock()->getCurrentTime();
 		uint32_t target = sender_timestamp + 1;
-		if (sender_timestamp > curr || target >= FIRMWARE_BUILD_EPOCH) {
+		if (sender_timestamp == UINT32_MAX) {  /* ZTC: +1 wraps to 0, before the build day */
+			strcpy(reply, "ERR: bad timestamp");
+		} else if (sender_timestamp > curr || target >= FIRMWARE_BUILD_EPOCH) {
 			getRTCClock()->setCurrentTime(target);
 			time_sync_report(TIME_SYNC_CLI);
 			MeshTimeSync* ts = _callbacks->getMeshTimeSync();
@@ -544,19 +546,21 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, const char* command, ch
 		int num = mesh::Utils::parseTextParts(tmp, parts, 5);
 		float freq = num > 0 ? strtof(parts[0], nullptr) : 0.0f;
 		float bw = num > 1 ? strtof(parts[1], nullptr) : 0.0f;
-		uint8_t sf = num > 2 ? atoi(parts[2]) : 0;
-		uint8_t cr = num > 3 ? atoi(parts[3]) : 0;
+		long sf = num > 2 ? strtol(parts[2], nullptr, 10) : 0L;  /* ZTC: range-checked before the cast */
+		long cr = num > 3 ? strtol(parts[3], nullptr, 10) : 0L;  /* ZTC */
 		int temp_timeout_mins = num > 4 ? atoi(parts[4]) : 0;
 		if (freq >= ZC_RADIO_FREQ_MIN_MHZ && freq <= ZC_RADIO_FREQ_MAX_MHZ && sf >= 5 && sf <= 12 &&
 		    cr >= 5 && cr <= 8 && zcRadioBwValid(bw) && temp_timeout_mins > 0 &&
 		    temp_timeout_mins <= ZC_TEMPRADIO_MAX_MINS) {
-			_callbacks->applyTempRadioParams(freq, bw, sf, cr, temp_timeout_mins);
+			_callbacks->applyTempRadioParams(freq, bw, (uint8_t)sf, (uint8_t)cr, temp_timeout_mins);  /* ZTC */
 			snprintf(reply, CLI_REPLY_SIZE, "OK - temp params for %d mins", temp_timeout_mins);
 		} else {
 			snprintf(reply, CLI_REPLY_SIZE, "Error: freq 150-2500, bw %s (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-%d", ZC_RADIO_BW_RANGE_STR, ZC_TEMPRADIO_MAX_MINS);
 		}
 	} else if (memcmp(command, "password ", 9) == 0) {
-		if (command[9] == 0) {
+		if (strcmp(_callbacks->getRole(), "companion") == 0) {  /* ZTC: neither stored nor used there */
+			strcpy(reply, "Error: not supported on companion");
+		} else if (command[9] == 0) {
 			strcpy(reply, "Error: empty admin password");	/* would disable admin login by password */
 		} else {
 			StrHelper::strzcpy(_prefs->password, &command[9], sizeof(_prefs->password));
@@ -1032,6 +1036,8 @@ bool CommonCLI::handleRadioCmd(uint32_t sender_timestamp, const char* command, c
 				long v;
 				if (!cliNum(&config[11], cliDefaults()->interference_threshold, &v)) {
 					strcpy(reply, "Error: expected a number or default");
+				} else if (v < 0 || v > 255) {  /* ZTC */
+					strcpy(reply, "Error: range 0-255, or default");
 				} else {
 					_prefs->interference_threshold = (uint8_t)v;
 					savePrefs();
@@ -1061,8 +1067,9 @@ bool CommonCLI::handleRadioCmd(uint32_t sender_timestamp, const char* command, c
 			bool want_def = (num == 1 && cliIsDefault(parts[0]));
 			float freq = want_def ? cliDefaults()->freq : (num > 0 ? strtof(parts[0], nullptr) : 0.0f);
 			float bw = want_def ? cliDefaults()->bw : (num > 1 ? strtof(parts[1], nullptr) : 0.0f);
-			uint8_t sf = want_def ? cliDefaults()->sf : (num > 2 ? (uint8_t)atoi(parts[2]) : 0);
-			uint8_t cr = want_def ? cliDefaults()->cr : (num > 3 ? (uint8_t)atoi(parts[3]) : 0);
+			/* ZTC: long, range-checked before the cast */
+			long sf = want_def ? (long)cliDefaults()->sf : (num > 2 ? strtol(parts[2], nullptr, 10) : 0L);
+			long cr = want_def ? (long)cliDefaults()->cr : (num > 3 ? strtol(parts[3], nullptr, 10) : 0L);
 			if (freq >= ZC_RADIO_FREQ_MIN_MHZ && freq <= ZC_RADIO_FREQ_MAX_MHZ && sf >= 5 && sf <= 12 &&
 			    cr >= 5 && cr <= 8 && zcRadioBwValid(bw)) {
 				/* Snapshot old params, then mutate _prefs and save so later
@@ -1076,8 +1083,8 @@ bool CommonCLI::handleRadioCmd(uint32_t sender_timestamp, const char* command, c
 				uint8_t old_cr   = _prefs->cr;
 				_prefs->freq = freq;
 				_prefs->bw   = bw;
-				_prefs->sf   = sf;
-				_prefs->cr   = cr;
+				_prefs->sf   = (uint8_t)sf;  /* ZTC */
+				_prefs->cr   = (uint8_t)cr;  /* ZTC */
 				mesh::offgridFreqEdited(*_prefs);
 				if (!_callbacks->savePrefs()) {  /* ZTC */
 					_save_failed = true;
@@ -1095,7 +1102,9 @@ bool CommonCLI::handleRadioCmd(uint32_t sender_timestamp, const char* command, c
 					strcpy(reply, "OK - reboot to apply");
 				}
 			} else {
-				strcpy(reply, "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default");
+				snprintf(reply, CLI_REPLY_SIZE,  /* ZTC: the board's range */
+					 "Error: freq 150-2500, bw %s (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
+					 ZC_RADIO_BW_RANGE_STR);
 			}
 		} else if (memcmp(config, "rxdelay ", 8) == 0) {
 			_prefs->rx_delay_base = cliIsDefault(&config[8]) ? cliDefaults()->rx_delay_base
@@ -1257,6 +1266,12 @@ void CommonCLI::handleGetCmd(uint32_t sender_timestamp, const char* command, cha
 		}
 	} else if (memcmp(config, "guest.password", 14) == 0) {
 		snprintf(reply, CLI_REPLY_SIZE, "> %s", _prefs->guest_password);
+	} else if (strcmp(config, "password") == 0) {  /* ZTC: only an admin or the console reaches the CLI */
+		if (strcmp(_callbacks->getRole(), "companion") == 0) {
+			strcpy(reply, "Error: not supported on companion");
+		} else {
+			snprintf(reply, replyCap(sender_timestamp), "> %s", _prefs->password);
+		}
 	} else if (sender_timestamp == 0 && memcmp(config, "prv.key", 7) == 0) {
 		uint8_t prv_key[PRV_KEY_SIZE];
 		int len = _callbacks->getSelfId().writeTo(prv_key, PRV_KEY_SIZE);
@@ -1499,7 +1514,7 @@ void CommonCLI::handleGetCmd(uint32_t sender_timestamp, const char* command, cha
 					 _prefs->meshtimesync != 0);
 		}
 	} else {
-		snprintf(reply, CLI_REPLY_SIZE, "??: %s", config);
+		snprintf(reply, replyCap(sender_timestamp), "??: %s", config);  /* ZTC */
 	}
 }
 
@@ -1712,9 +1727,11 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, const char* command, cha
 #endif
 	} else if (memcmp(config, "flood.advert.interval ", 22) == 0) {
 		long hours;
-		if (!cliNum(&config[22], cliDefaults()->flood_advert_interval, &hours)) {
+		if (strcmp(_callbacks->getRole(), "companion") == 0) {  /* ZTC: no timer, not stored */
+			strcpy(reply, "Error: not supported on companion");
+		} else if (!cliNum(&config[22], cliDefaults()->flood_advert_interval, &hours)) {
 			strcpy(reply, "Error: expected 0, 3-168 hours, or default");
-		} else if ((hours > 0 && hours < 3) || (hours > 168)) {
+		} else if (hours < 0 || (hours > 0 && hours < 3) || (hours > 168)) {  /* ZTC: < 0 */
 			strcpy(reply, "Error: interval range is 3-168 hours");
 		} else {
 			_prefs->flood_advert_interval = (uint8_t)hours;
@@ -1724,11 +1741,13 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, const char* command, cha
 		}
 	} else if (memcmp(config, "advert.interval ", 16) == 0) {
 		long mins;
-		if (!cliNum(&config[16], (long)cliDefaults()->advert_interval * 2, &mins)) {
+		if (strcmp(_callbacks->getRole(), "companion") == 0) {  /* ZTC: no timer, not stored */
+			strcpy(reply, "Error: not supported on companion");
+		} else if (!cliNum(&config[16], (long)cliDefaults()->advert_interval * 2, &mins)) {
 			snprintf(reply, CLI_REPLY_SIZE,
 				 "Error: expected 0, %d-240 minutes, or default",
 				 MIN_LOCAL_ADVERT_INTERVAL);
-		} else if ((mins > 0 && mins < MIN_LOCAL_ADVERT_INTERVAL) || (mins > 240)) {
+		} else if (mins < 0 || (mins > 0 && mins < MIN_LOCAL_ADVERT_INTERVAL) || (mins > 240)) {  /* ZTC: < 0 */
 			snprintf(reply, CLI_REPLY_SIZE, "Error: interval range is %d-240 minutes", MIN_LOCAL_ADVERT_INTERVAL);
 		} else {
 			_prefs->advert_interval = (uint8_t)(mins / 2);
@@ -1751,9 +1770,13 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, const char* command, cha
 		savePrefs();
 		strcpy(reply, "OK");
 	} else if (memcmp(config, "guest.password ", 15) == 0) {
-		StrHelper::strzcpy(_prefs->guest_password, &config[15], sizeof(_prefs->guest_password));
-		savePrefs();
-		strcpy(reply, "OK");
+		if (strcmp(_callbacks->getRole(), "companion") == 0) {  /* ZTC: not stored there */
+			strcpy(reply, "Error: not supported on companion");
+		} else {
+			StrHelper::strzcpy(_prefs->guest_password, &config[15], sizeof(_prefs->guest_password));
+			savePrefs();
+			strcpy(reply, "OK");
+		}
 	} else if (memcmp(config, "prv.key ", 8) == 0) {
 		uint8_t prv_key[PRV_KEY_SIZE];
 		bool success = mesh::Utils::fromHex(prv_key, PRV_KEY_SIZE, &config[8]);

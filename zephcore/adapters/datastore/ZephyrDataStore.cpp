@@ -715,6 +715,10 @@ uint8_t ZephyrDataStore::getBlobByKey(const uint8_t key[], int key_len, uint8_t 
 	uint8_t len = 0;
 	while (fs_read(&file, (uint8_t *)&tmp, sizeof(tmp)) == (ssize_t)sizeof(tmp)) {
 		if (memcmp(key, tmp.key, 7) == 0) {
+			if (tmp.len > MAX_ADVERT_PKT_LEN) {  /* ZTC: a damaged record */
+				LOG_WRN("getBlobByKey: record length %u is invalid", tmp.len);
+				break;
+			}
 			len = tmp.len;
 			memcpy(dest_buf, tmp.data, len);
 			break;
