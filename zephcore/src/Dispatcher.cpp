@@ -201,10 +201,10 @@ void Dispatcher::loop() {
   // ZEPHCORE: no inbound (delayed) queue.
   if (checkRecv()) recontendForeign((uint32_t)_ms->getMillis());  // ZTC: ADR 0019 hybrid
   checkSend();
-  armNextScheduledTx((uint32_t)_ms->getMillis());  // ZTC: 3ec66041
+  armNextScheduledTx((uint32_t)_ms->getMillis());  // ZTC
 }
 
-// ZTC: 3ec66041 — never let a later wake overwrite a sooner one already armed.
+// ZTC: a later wake never replaces a sooner one already armed.
 void Dispatcher::notifyTxQueued(uint32_t delay_ms) {
   if (!_tx_queued_cb) return;
   uint32_t now = (uint32_t)_ms->getMillis();
@@ -215,7 +215,7 @@ void Dispatcher::notifyTxQueued(uint32_t delay_ms) {
   _tx_queued_cb(delay_ms, _tx_queued_user_data);
 }
 
-// ZTC: ADR 0019 hybrid — Meshtastic frames redraw after every heard/sent frame.
+// ZTC: Meshtastic frames draw their window again after every heard or sent frame.
 void Dispatcher::recontendForeign(uint32_t now) {
   int total = _mgr->getOutboundTotal();
   for (int i = 0; i < total; i++) {
@@ -226,9 +226,8 @@ void Dispatcher::recontendForeign(uint32_t now) {
   }
 }
 
-// ZTC: 3ec66041 — arm the wake of the soonest future packet in the queue.
+// ZTC: arms the wake of the soonest packet still in the future.
 void Dispatcher::armNextScheduledTx(uint32_t now) {
-  if (tx_hold) return;
   bool found = false;
   uint32_t soonest = 0;
   int total = _mgr->getOutboundTotal();
@@ -239,10 +238,7 @@ void Dispatcher::armNextScheduledTx(uint32_t now) {
       found = true;
     }
   }
-  if (found && (!tx_wake_armed || (int32_t)(tx_wake_at - now) <= 0 ||
-                (int32_t)((now + soonest) - tx_wake_at) < 0)) {
-    notifyTxQueued(soonest);
-  }
+  if (found) notifyTxQueued(soonest);
 }
 
 // ZEPHCORE: deadline-driven maintenance. The event loop calls
@@ -287,7 +283,7 @@ uint32_t Dispatcher::msUntilNextMaintenance() {
   if (!prev_isrecv_mode && !(_err_flags & ERR_EVENT_STARTRX_TIMEOUT)) {
     next = maintenanceSooner(next, maintenanceUntil(now, radio_nonrx_start + RADIO_STALL_THRESHOLD_MS));
   }
-  // ZTC: ROLE-1 — wake past TX expiry if the radio already gave up (!isTxActive).
+  // ZTC: a transmit the radio already gave up on wakes the loop at its expiry.
   if (outbound && !_radio->isTxActive()) {
     int32_t left = (int32_t)(outbound_expiry - now);
     next = maintenanceSooner(next, left >= 0 ? (uint32_t)left + 1U : 0U);
@@ -447,13 +443,15 @@ bool Dispatcher::txBudgetAllowsSend(uint32_t now) {
 // sensitive and relaxed one step, regardless of cad.auto (persisted via
 // onCadOffsetChanged()). Any successful transmit ends the streak.
 void Dispatcher::onLbtRefused(uint32_t now, int len, uint32_t rx_seq) {
-  int reason = _radio->txStartRefusal();  // ZTC: RADIO-4
-  uint32_t retry = outbound->isForeign() ? getForeignContentionDelay(outbound) : getCADFailRetryDelay();  // ZTC
+  uint32_t retry = getCADFailRetryDelay();
+  // ZTC: a driver error is not a busy channel: retried in place, the LBT bookkeeping left alone.
+  int reason = _radio->txStartRefusal();
   if (reason != -EBUSY) {
     LOG_WRN("checkSend: startSendRaw failed (%d), re-queuing delay=%u", reason, retry);
-    logTxFail(outbound, payloadOnAir(outbound));
-    _mgr->requeueOutbound(outbound, outbound_priority, futureMillis((int)retry));
+    logTxFail(outbound, outbound->getRawLength());
+    _mgr->requeueOutbound(outbound, outbound_priority, futureMillis(0));
     outbound = NULL;
+    holdTxUntil(now + retry);
     notifyTxQueued(retry);
     return;
   }
@@ -495,7 +493,9 @@ void Dispatcher::onLbtRefused(uint32_t now, int len, uint32_t rx_seq) {
   // Due now: next_tx_time holds it, and checkSend() must keep seeing a due
   // packet to notice the reception end that reschedules the retry. Front of the
   // queue: it keeps its place ahead of equal-priority packets.
-  _mgr->requeueOutbound(outbound, outbound_priority, futureMillis(0));
+  // ZTC: a foreign frame waits out its own contention window instead.
+  uint32_t at = outbound->isForeign() ? now + getForeignContentionDelay(outbound) : futureMillis(0);
+  _mgr->requeueOutbound(outbound, outbound_priority, at);
   outbound = NULL;
   notifyTxQueued(retry);
 }
@@ -701,7 +701,8 @@ void Dispatcher::checkSend() {
       // without LBT CAD; a reception in progress still holds it (LLD 02 §27).
       uint32_t ceiling = getLbtCeilingMs();
       bool forced = ceiling != 0 && outbound->_zc_lbt_since != 0 &&
-                    now - outbound->_zc_lbt_since >= ceiling;
+                    now - outbound->_zc_lbt_since >= ceiling &&
+                    !outbound->isForeign();  // ZTC: a foreign frame always keeps LBT
       _radio->setNextTxForeign(outbound->isForeign());  // ZTC
       bool success = forced ? _radio->startSendRawNoLbt(raw, len) : _radio->startSendRaw(raw, len);
       if (!success) {

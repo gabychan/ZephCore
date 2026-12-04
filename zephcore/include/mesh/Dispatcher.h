@@ -401,7 +401,7 @@ private:
   void onLbtRefused(uint32_t now, int len, uint32_t rx_seq);
   void waitForRxEnd(uint32_t rx_seq) { wait_rx_end = true; rx_end_seq_seen = rx_seq; }
   // Hold every transmit until t. The only writer of next_tx_time after begin().
-  void holdTxUntil(uint32_t t) { next_tx_time = t; tx_hold = true; tx_wake_armed = false; }  // ZTC: clear wake guard
+  void holdTxUntil(uint32_t t) { next_tx_time = t; tx_hold = true; tx_wake_armed = false; }  // ZTC: a hold drops the wake armed before it
   void armNextScheduledTx(uint32_t now);  // ZTC
   void recontendForeign(uint32_t now);    // ZTC: ADR 0019 hybrid (Meshtastic only)
   void noteTxAttempt(const Packet* pkt, const char* outcome, uint32_t retry_ms);

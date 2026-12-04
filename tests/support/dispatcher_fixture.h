@@ -27,6 +27,8 @@ struct Radio : mesh::Radio {
     bool next_foreign = false, foreign_capable = true; // ZTC:
     void setNextTxForeign(bool foreign) override { next_foreign = foreign; } // ZTC:
     bool supportsForeign() const override { return foreign_capable; } // ZTC:
+    int refusal = -EBUSY; // ZTC:
+    int txStartRefusal() const override { return refusal; } // ZTC:
     int recvRaw(uint8_t *bytes, int size) override {
         if (incoming.empty()) return 0;
         auto raw = incoming.front(); incoming.pop_front();
@@ -88,6 +90,10 @@ struct Dispatcher : mesh::Dispatcher {
     std::vector<std::vector<uint8_t>> foreign_rx;
     std::vector<uint32_t> heard_air;
     unsigned raw_logged = 0;
+    uint32_t foreign_delay = 0;  // 0 = the MeshCore slot
+    uint32_t getForeignContentionDelay(const mesh::Packet* p) override {
+        return foreign_delay ? foreign_delay : mesh::Dispatcher::getForeignContentionDelay(p);
+    }
     Dispatcher(Radio& radio, Clock& clock, mesh::PacketManager& pool) : mesh::Dispatcher(radio, clock, pool) {
         setTxQueuedCallback([](uint32_t delay, void *self) {
             static_cast<Dispatcher*>(self)->wakes.push_back(delay);

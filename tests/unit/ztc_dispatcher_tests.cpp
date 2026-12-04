@@ -255,3 +255,55 @@ TEST(dispatch_tx_abandoned, "ZTC-DISPATCH-016", "A transmit the driver gives up 
     CHECK(f.dispatcher.failures == 1 && f.radio.finished == 1 && f.radio.sent.size() == 2);
     f.complete(); CHECK(f.pool.getFreeCount() == 32);
 }
+
+TEST(dispatch_foreign_lbt_hold, "ZTC-DISPATCH-017", "A refused foreign frame waits out its own window, and holds a MeshCore packet for one LBT slot only") {
+    Fixture f; f.begin();
+    f.dispatcher.foreign_delay = 3000;
+    std::vector<uint8_t> frame(30, 9);
+    CHECK(f.dispatcher.sendForeign(frame.data(), (int)frame.size(), 1, 0));
+    f.radio.accept = false; f.dispatcher.loop();                   // busy channel at 100
+    CHECK(f.radio.attempts == 1 && f.dispatcher.wakes.back() == 100);
+    f.radio.accept = true;
+    f.dispatcher.sendPacket(f.packet(), 2, 0);
+    f.clock.now = 200; f.dispatcher.loop();                        // one MeshCore slot later
+    CHECK(f.radio.sent.size() == 1 && !f.radio.sent_foreign[0]);
+    f.complete();                                                  // our TX ended at 200: the frame draws again
+    f.clock.now = 3199; f.dispatcher.loop(); CHECK(f.radio.sent.size() == 1);
+    f.clock.now = 3200; f.dispatcher.loop();
+    CHECK(f.radio.sent.size() == 2 && f.radio.sent_foreign[1]);
+    f.complete(); CHECK(f.pool.getFreeCount() == 32);
+}
+
+TEST(dispatch_foreign_no_ceiling, "ZTC-DISPATCH-018", "cad.ceiling never sends a foreign frame without LBT; a MeshCore packet still gets it") {
+    auto forcedAfter = [](bool foreign) {
+        Fixture f; f.begin(); f.dispatcher.ceiling = 500;
+        std::vector<uint8_t> frame(30, 9);
+        if (foreign) CHECK(f.dispatcher.sendForeign(frame.data(), (int)frame.size(), 1, 0));
+        else f.dispatcher.sendPacket(f.packet(), 1, 0);
+        f.radio.accept = false;
+        for (uint32_t t = 100; t <= 2000; t += 100) { f.clock.now = t; f.dispatcher.loop(); }
+        unsigned forced = f.radio.no_lbt;
+        if (!f.radio.sent.empty()) f.complete();
+        while (f.pool.getOutboundTotal() > 0) f.dispatcher.releasePacket(f.pool.removeOutboundByIdx(0));
+        return forced;
+    };
+    CHECK(forcedAfter(false) == 1);
+    CHECK(forcedAfter(true) == 0);
+}
+
+TEST(dispatch_driver_error, "ZTC-DISPATCH-019", "A driver error keeps the packet's place and holds one slot, without counting as an LBT refusal") {
+    Fixture f; f.begin();
+    auto a = f.packet(); a->payload[0] = 0xA1;
+    auto b = f.packet(); b->payload[0] = 0xB2;
+    f.dispatcher.sendPacket(a, 1, 0); f.dispatcher.sendPacket(b, 1, 0);
+    f.radio.refusal = -EIO; f.radio.accept = false;
+    f.dispatcher.loop();                                           // refused at 100
+    CHECK(f.radio.attempts == 1 && f.dispatcher.wakes.back() == 100);
+    CHECK(f.dispatcher.lbtStats() == "streak:0ms max:0ms ref:0 ceil:0");
+    f.radio.accept = true;
+    f.clock.now = 150; f.dispatcher.loop(); CHECK(f.radio.attempts == 1);   // held
+    f.clock.now = 200; f.dispatcher.loop();
+    CHECK(f.radio.sent.size() == 1 && f.radio.sent[0].back() == 0xA1);       // the refused one first
+    f.complete(); f.dispatcher.loop(); f.complete();
+    CHECK(f.radio.sent.size() == 2 && f.pool.getFreeCount() == 32);
+}

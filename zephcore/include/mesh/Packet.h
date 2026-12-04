@@ -53,6 +53,7 @@ public:
   uint8_t path[MAX_PATH_SIZE];
   uint8_t payload[MAX_PACKET_PAYLOAD];
   int8_t _snr;
+  uint8_t tx_window;  // ZTC: foreign TX window (mt::TxWindow)
   // ZEPHCORE: uptime ms of this packet's first LBT refusal or final-gate
   // deferral, 0 = none yet; cleared when first queued (cad.ceiling).
   uint32_t _zc_lbt_since;
@@ -62,7 +63,6 @@ public:
   uint32_t _zc_queued_ms;
   uint32_t _zc_queue_delay_ms;
 #endif
-  uint8_t tx_window;  // ZTC: foreign TX window (mt::TxWindow)
 
   /**
    * \brief calculate the hash of payload + type

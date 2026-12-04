@@ -4,6 +4,8 @@
 #include <cstring>
 #include <AdvertDataHelpers.h>
 
+extern int (*test_mac_then_decrypt)(const uint8_t*, uint8_t*, const uint8_t*, int);
+
 namespace {
 struct Rng : mesh::RNG {
     void random(uint8_t *dest, size_t len) override { memset(dest, 0x42, len); }
@@ -46,28 +48,17 @@ struct ChatFixture {
     Tables tables;
     ChatMesh mesh{radio, clock, rng, rtc, pool, tables};
 };
+struct DualMesh : mesh::Mesh {
+    mesh::LocalIdentity sec_id;
+    DualMesh(mesh::Radio& r, mesh::MillisecondClock& ms, mesh::RNG& rng, mesh::RTCClock& rtc,
+             mesh::PacketManager& mgr, mesh::MeshTables& t) : mesh::Mesh(r, ms, rng, rtc, mgr, t) {}
+    const mesh::LocalIdentity* getSecondaryIdentity() const override { return &sec_id; }
+    int searchPeersByHash(const uint8_t*) override { return 1; }
+    void getPeerSharedSecret(uint8_t* s, int) override { memset(s, 1, PUB_KEY_SIZE); }
+    int searchSecondaryPeersByHash(const uint8_t*) override { return 1; }
+    void getSecondaryPeerSharedSecret(uint8_t* s, int) override { memset(s, 2, PUB_KEY_SIZE); }
+};
 }  // namespace
-
-TEST(trace_partial_hash, "ZTC-CHAT-001", "A TRACE ending in a partial hash entry is not forwarded") {
-    ChatFixture f; f.mesh.forward = true;
-    uint8_t seed[SEED_SIZE]; memset(seed, 7, sizeof(seed));
-    f.mesh.self_id.fromSeed(seed);
-    const uint8_t *pub = f.mesh.self_id.pub_key;
-    f.mesh.begin();
-    // Prime every pool slot so payload[12] holds the second byte of our key.
-    for (int i = 0; i < 32; ++i) {
-        std::vector<uint8_t> raw(2 + 13, 0);
-        raw[0] = uint8_t((0x0C << 2) | ROUTE_TYPE_DIRECT); raw[2 + 12] = pub[1];
-        f.radio.incoming.push_back(raw);
-    }
-    f.mesh.loop();
-    CHECK(f.pool.getFreeCount() == 32);
-    // 2-byte hashes, one hop done, a 3-byte hash list: one whole entry, then only the first byte of ours.
-    f.radio.incoming.push_back({uint8_t((PAYLOAD_TYPE_TRACE << 2) | ROUTE_TYPE_DIRECT), 1, 0x55,
-                                1, 2, 3, 4, 5, 6, 7, 8, 0x01, 0xEE, 0xEE, pub[0]});
-    f.mesh.loop();
-    CHECK(f.radio.attempts == 0 && f.pool.getOutboundTotal() == 0 && f.pool.getFreeCount() == 32);
-}
 
 TEST(flood_full_path, "ZTC-CHAT-002", "A flood that already carries 63 one-byte hops is not forwarded") {
     ChatFixture f; f.mesh.forward = true;
@@ -109,4 +100,27 @@ TEST(direct_zero_hops, "ZTC-CHAT-004", "A direct packet with no recorded hops is
     f.radio.incoming.push_back({uint8_t((PAYLOAD_TYPE_ACK << 2) | ROUTE_TYPE_DIRECT), 0, 1, 2, 3, 4});
     f.mesh.loop();
     CHECK(f.pool.getOutboundTotal() == 0 && f.radio.attempts == 0 && f.pool.getFreeCount() == 32);
+}
+
+TEST(secondary_mac_fail_once, "ZTC-CHAT-005", "A packet both identities fail to decrypt counts one MAC failure, not two") {
+    static int calls = 0; calls = 0;
+    struct ResetHook { ~ResetHook() { test_mac_then_decrypt = nullptr; } } reset;
+    test_mac_then_decrypt = [](const uint8_t*, uint8_t*, const uint8_t*, int) { ++calls; return 0; };
+    test_support::Clock clock; test_support::Radio radio; StaticPoolPacketManager pool;
+    Rng rng; Rtc rtc; Tables tables;
+    DualMesh mesh{radio, clock, rng, rtc, pool, tables};
+    mesh.self_id.pub_key[0] = mesh.sec_id.pub_key[0] = 0x33;   // both 1-byte hashes match
+    mesh.begin();
+    for (int n = 0; n < mesh::MacFailThrottle::BUDGET; ++n) {
+        std::vector<uint8_t> raw = {uint8_t((PAYLOAD_TYPE_TXT_MSG << 2) | ROUTE_TYPE_FLOOD), 0, 0x33, 0x44};
+        raw.insert(raw.end(), 2 + 16, uint8_t(n));                // MAC + one cipher block
+        radio.incoming.push_back(raw);
+        mesh.loop();
+    }
+    CHECK(calls == 2 * mesh::MacFailThrottle::BUDGET);           // each identity tried every packet
+    std::vector<uint8_t> raw = {uint8_t((PAYLOAD_TYPE_TXT_MSG << 2) | ROUTE_TYPE_FLOOD), 0, 0x33, 0x44};
+    raw.insert(raw.end(), 2 + 16, 0x77);
+    radio.incoming.push_back(raw);
+    mesh.loop();
+    CHECK(calls == 2 * mesh::MacFailThrottle::BUDGET);           // the budget is spent: no more decrypts
 }

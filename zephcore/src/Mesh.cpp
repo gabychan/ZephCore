@@ -225,6 +225,7 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
         // FUTURE: could send back multiple paths, using createPathReturn(), and let sender choose which to use(?)
 
         bool handled = false;  // ZTC: track primary match for secondary fallback
+        bool mac_failed = false;  // ZTC: one MAC failure per packet
         if (self_id.isHashMatch(&dest_hash)) {
           // scan contacts DB, for all matching hashes of 'src_hash' (max 4 matches supported ATM)
           // ZEPHCORE: a source hash over its failure budget is not decrypted (LLD 02 §31).
@@ -282,12 +283,14 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
           } else {
             MESH_DEBUG_PRINTLN("%s recv matches no peers, src_hash=%02X", getLogDateTime(), (uint32_t)src_hash);
             if (num > 0) macFails().fail(src_hash, (uint32_t)_ms->getMillis());  // ZEPHCORE: LLD 02 §31
+            mac_failed = num > 0;  // ZTC
           }
         }
         // ZTC: secondary virtual identity dispatch (inherits MacFailThrottle and extra_type check).
         const LocalIdentity* sec = getSecondaryIdentity();
         if (!handled && sec && sec->isHashMatch(&dest_hash)) {
-          int num = macFails().blocked(src_hash, (uint32_t)_ms->getMillis()) ? 0 : searchSecondaryPeersByHash(&src_hash);
+          bool blocked = !mac_failed && macFails().blocked(src_hash, (uint32_t)_ms->getMillis());
+          int num = blocked ? 0 : searchSecondaryPeersByHash(&src_hash);
           bool found = false;
           for (int j = 0; j < num; j++) {
             uint8_t secret[PUB_KEY_SIZE];
@@ -332,7 +335,7 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
           }
           if (found) {
             pkt->markDoNotRetransmit();
-          } else if (num > 0) {
+          } else if (num > 0 && !mac_failed) {
             macFails().fail(src_hash, (uint32_t)_ms->getMillis());
           }
         }
@@ -509,7 +512,7 @@ void Mesh::removeSelfFromPath(Packet* pkt) {
 
 DispatcherAction Mesh::routeRecvPacket(Packet* packet) {
   uint8_t n = packet->getPathHashCount();
-  // ZTC: MESH-13 — hop count is 6 bits; a 64th hop would spill into hash-size bits.
+  // ZTC: the hop count is 6 bits; a 64th hop would spill into the hash-size bits.
   if (packet->isRouteFlood() && !packet->isMarkedDoNotRetransmit()
     && n < 63 && (n + 1)*packet->getPathHashSize() <= MAX_PATH_SIZE && allowPacketForward(packet)) {
     // append this node's hash to 'path'
