@@ -39,6 +39,7 @@ Every upstream-owned file modified by ZephtaCore must be listed here with its ju
 | `AGENTS.md` | Fork addendum pointing to ADR 0031 & this runbook | `docs/adr/ztc/0031-*`, `docs/zephtacore/UPSTREAM_SYNC.md` |
 | `docs/adr/README.md` | 1-line link to `ztc/README.md` | `docs/adr/ztc/README.md` |
 | `zephcore/CMakeLists.txt` | `include(zephtacore.cmake)` | `zephcore/zephtacore.cmake` |
+| `zephcore/zephtacore.cmake` | Compiles `cli_parse.cpp` and `helpers/meshtastic/*.cpp` under `ZEPHTACORE_MESHTASTIC` | Fork sidecar CMake |
 | `zephcore/Kconfig` | `rsource "Kconfig.zephtacore"` | `zephcore/Kconfig.zephtacore` |
 | `tests/CMakeLists.txt` | `include(CMakeLists.ztc.cmake)` | `tests/CMakeLists.ztc.cmake` |
 | `zephcore/patches/zephyr/0003-lora-sx126x-native.patch` | Per-direction sync words & TX preamble in `sx126x.{h,c}` | `LoRaRadio.{h,cpp}` |
@@ -49,11 +50,16 @@ Every upstream-owned file modified by ZephtaCore must be listed here with its ju
 | `zephcore/patches/zephyr-new/include/zephyr/drivers/lora/zc_lora_timing.h` | `zc_lora_rx_duty` / `zc_lora_rx_duty_window()` | `LoRaRadio.cpp`, `ztc_*_tests.cpp` |
 | `zephcore/adapters/radio/LoRaRadioOps.h` & `radio_ops_{sx126x,lr1110,lr2021}.cpp` | `SyncKind`, `bool recalibrate`, `abort_tx`, `set_sync_words`, `set_tx_preamble_len` | `LoRaRadio.{h,cpp}` |
 | `zephcore/adapters/radio/LoRaRadio.{h,cpp}` | Dual-protocol sync/preamble/duty window, `RADIO-1`, `RADIO-4` (`_tx_refusal`), `RADIO-6`, `RADIO-8` | `Dispatcher` |
-| `zephcore/include/mesh/Dispatcher.h` | Minimal `mesh::Radio` virtuals (`getEstForeignAirtimeFor`, `txStartRefusal`, `setNextTxForeign`, `setMtListen`, `supportsForeign`, active SF/BW) | `LoRaRadio` |
+| `zephcore/include/mesh/Packet.h` | `FOREIGN_HEADER`, `isForeign()`, `tx_window` | `ForeignTail.h`, `Dispatcher` |
+| `zephcore/include/mesh/StaticPoolPacketManager.h` & `.cpp` | `rescheduleOutbound()` (`recontendForeign`) + `MESH-7` recycled slot clearing | `Dispatcher`, `ForeignTail.h` |
+| `zephcore/include/mesh/ContentionTracker.h` & `.cpp` | `computeForeignHash32()` + foreign branch in `computePacketHash32()` | `Mesh` |
+| `zephcore/include/mesh/Dispatcher.h` & `src/Dispatcher.cpp` | `sendForeign()`, `ForeignTail`, `onRecvForeign()`, `recontendForeign()`, `TxStall`, `3ec66041` wake guard, `ROLE-1`, `RADIO-4` | `TxStall.h`, `ForeignTail.h`, `Mesh` |
+| `zephcore/include/mesh/Mesh.h` & `src/Mesh.cpp` | `originFloodDelay()`, `relayForeign()`, `moveForeignWindow()`, secondary virtual identity hooks, `MESH-13` (`n < 63`) | `helpers/meshtastic/*`, `VirtualRoom.h` |
+| `zephcore/helpers/RegionMap.cpp` & `BaseChatMesh.cpp` | `MESH-4` (`MAX_REGION_ENTRIES`) & `MESH-9` (`_pendingLoopback`) bounds fixes | Upstream PR candidate |
 | `zephcore/helpers/oled_power.c` | `DT_HAS_COMPAT_STATUS_OKAY` + `I2C_DT_SPEC_GET` | Upstream PR candidate |
 | `zephcore/adapters/board/zephyr_poweroff.{c,h}` | `zephcore_power_off_low_battery()` & `ZEPHCORE_BATTERY_WAKE` LPCOMP prep | `PowerPolicy.cpp` (ADR 0017) |
 
-*(Updated as dispatcher, CLI, prefs, and role seams are wired in `sync/1.18.3`.)*
+*(Updated as CLI, prefs, and role seams are wired in `sync/1.18.3`.)*
 
 ---
 
@@ -62,11 +68,14 @@ Every upstream-owned file modified by ZephtaCore must be listed here with its ju
 Generic improvements currently carried in ZephtaCore that do not depend on Meshtastic and should be upstreamed as small, independent PRs to shrink the fork's footprint (note: ADR 0018 `HEADER_ERR` rejection, `RADIO-5` LR20xx TCXO fallback, `RADIO-10`, and Zephyr `add26c03` `MMU_PAGE_SIZE=0x10000` are already resolved in `1.18.3-zephcore`):
 
 1. **`oled_power.c` devicetree identification (`9d433583` / `ce1d9275`):** Use `DT_HAS_COMPAT_STATUS_OKAY` + `I2C_DT_SPEC_GET` instead of hardcoded `0x3D` on `i2c0`.
-2. **Bounds & pool hygiene fixes (`429894aa`):** Check any remaining gaps in `RegionMap::putRegion` (overflow check regardless of `id == 0`), `Mesh::routeRecvPacket` 6-bit hop cap (`n < 63`), `BaseChatMesh::importContact` pending loopback overwrite guard, and `StaticPoolPacketManager::allocNew` header/transport clearing.
-3. **`lora_radio_zc_abort_tx()` + `LoRaRadio` deferral/refusal/RSSI fixes (`RADIO-1`, `RADIO-4`, `RADIO-6`, `RADIO-8`):**
+2. **Bounds & pool hygiene fixes (`429894aa`):** `RegionMap::putRegion` overflow check regardless of `id == 0` (`MESH-4`), `Mesh::routeRecvPacket` 6-bit hop cap (`n < 63`, `MESH-13`), `BaseChatMesh::importContact` pending loopback overwrite guard (`MESH-9`), and `StaticPoolPacketManager::allocNew` recycled-slot clearing (`MESH-7`).
+3. **Dispatcher TX wake & expiry deadlines (`3ec66041`, `ROLE-1`):**
+   - `notifyTxQueued()` / `armNextScheduledTx()` (`3ec66041`) so a later queued packet never overwrites a sooner TX wake already armed.
+   - `Dispatcher::msUntilNextMaintenance()` TX expiry deadline (`ROLE-1`, `3e66ddb1`) when `!_radio->isTxActive()`.
+4. **`lora_radio_zc_abort_tx()` + `LoRaRadio` deferral/refusal/RSSI fixes (`RADIO-1`, `RADIO-4`, `RADIO-6`, `RADIO-8`):**
    - `lora_radio_zc_abort_tx()` (`RADIO-1`) to clear `LORA_RADIO_OP_TX` if `TX_DONE` is lost across all 3 native radios.
    - `txStartRefusal()` (`RADIO-4`) so driver errors do not increment LBT starvation / relax adaptive CAD.
    - `bool recalibrate()` (`RADIO-6`) returning whether calibration actually ran so deferred recalibrations do not advance the temperature stamp.
    - Remove duplicate `_last_rssi`/`_last_snr` write in `LoRaRadio::rxCallbackStatic()` (`RADIO-8`: single writer in `recvRaw()`).
-4. **`CommonCLI` `savePrefs()` error propagation (`a40d9d61`):** `bool savePrefs()` + `replyIfUnsaved()` so failed flash writes do not report `OK`.
-5. **Future generic feature candidates:** Byte-sized companion offline queue (ADR 0030), 510 contacts + PSRAM secret cache, pinned RX duty-cycle window unit tests (`1093b50e`), low-battery LPCOMP auto-shutdown/wake (ADR 0017).
+5. **`CommonCLI` `savePrefs()` error propagation (`a40d9d61`):** `bool savePrefs()` + `replyIfUnsaved()` so failed flash writes do not report `OK`.
+6. **Future generic feature candidates:** Byte-sized companion offline queue (ADR 0030), 510 contacts + PSRAM secret cache, pinned RX duty-cycle window unit tests (`1093b50e`), low-battery LPCOMP auto-shutdown/wake (ADR 0017).

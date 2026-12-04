@@ -33,7 +33,14 @@ mesh::Packet* StaticPoolPacketManager::allocNew() {
   init_pool();  // ZEPHCORE
   // ZEPHCORE: count the misses (getAllocFails()).
   mesh::Packet* pkt = unused.removeByIdx(0);  // just get first one (returns NULL if empty)
-  if (pkt == NULL && alloc_fails < UINT32_MAX) alloc_fails++;
+  if (pkt == NULL && alloc_fails < UINT32_MAX) {
+    alloc_fails++;
+  } else if (pkt != NULL) {
+    // ZTC: MESH-7 — clear recycled slot so releasePacket() cannot read residual foreign tail state
+    pkt->header = 0;
+    pkt->transport_codes[0] = 0;
+    pkt->tx_window = 0;
+  }
   return pkt;
 }
 
@@ -91,6 +98,9 @@ mesh::Packet* StaticPoolPacketManager::removeOutboundByIdx(int i) {
 // ZEPHCORE: schedule access instead of the inbound queue.
 uint32_t StaticPoolPacketManager::getOutboundSchedule(int i) const {
   return send_queue.scheduleAt(i);
+}
+bool StaticPoolPacketManager::rescheduleOutbound(int i, uint32_t new_scheduled_for) {  // ZTC
+  return send_queue.reschedule(i, new_scheduled_for);
 }
 uint8_t StaticPoolPacketManager::peekNextOutboundPriority(uint32_t now) const {
   return send_queue.peekPriority(now);

@@ -62,6 +62,7 @@ public:
   uint32_t _zc_queued_ms;
   uint32_t _zc_queue_delay_ms;
 #endif
+  uint8_t tx_window;  // ZTC: foreign TX window (mt::TxWindow)
 
   /**
    * \brief calculate the hash of payload + type
@@ -83,6 +84,12 @@ public:
    * \returns  one of PAYLOAD_TYPE_ values
    */
   uint8_t getPayloadType() const { return (header >> PH_TYPE_SHIFT) & PH_TYPE_MASK; }
+
+  // ZTC: a frame that is not a MeshCore packet (a Meshtastic frame): the payload
+  // is the whole on-air frame. Payload version 3 never arrives from the radio
+  // (Dispatcher::tryParsePacket rejects it), so this cannot be set by a received packet.
+  static constexpr uint8_t FOREIGN_HEADER = 0xFD;  // ver 3, type RAW_CUSTOM, route FLOOD
+  bool isForeign() const { return header == FOREIGN_HEADER; }
 
   /**
    * \returns  one of PAYLOAD_VER_ values

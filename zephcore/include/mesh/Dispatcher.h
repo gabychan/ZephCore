@@ -5,6 +5,8 @@
 #include <mesh/Packet.h>
 #include <mesh/Utils.h>
 #include <mesh/Maintenance.h>  // ZEPHCORE: deadline-driven maintenance
+#include <mesh/TxStall.h>  // ZTC: per-cause TX stalls
+#include <mesh/ForeignTail.h>  // ZTC: tail of a foreign frame longer than a Packet
 #include <errno.h>  // ZTC: txStartRefusal() returns negated errno
 #include <string.h>
 
@@ -183,6 +185,7 @@ public:
   // are processed immediately; the adaptive contention window replaces upstream's
   // score-based RX delay. Instead, schedule access:
   virtual uint32_t getOutboundSchedule(int i) const = 0;
+  virtual bool rescheduleOutbound(int i, uint32_t new_scheduled_for) { (void)i; (void)new_scheduled_for; return false; }  // ZTC
   virtual uint8_t peekNextOutboundPriority(uint32_t now) const = 0;
   // ZEPHCORE: puts back a packet just taken by getNextOutbound() that could not
   // be sent (LBT refusal, final RX gate), ahead of its equal-priority peers so it
@@ -224,6 +227,8 @@ typedef uint32_t  DispatcherAction;
 class Dispatcher {
   Packet* outbound;  // current outbound packet
   uint32_t outbound_expiry, outbound_start, total_air_time, rx_air_time;
+  uint32_t foreign_air_time;  // ZTC: foreign frames heard and sent, counted in both totals too
+  uint32_t foreign_rx_air;    // ZTC: frame onRecvForeign() is handling, 0 outside it
   uint32_t next_tx_time;
   uint32_t cad_busy_start;
   uint32_t radio_nonrx_start;
@@ -243,6 +248,7 @@ class Dispatcher {
   uint32_t lbt_streak_max;
   uint8_t lbt_refusals;
   uint32_t lbt_forced;        // sends past the LBT ceiling (get lbt.stats ceil:)
+  TxStall stall_lbt, stall_rx;  // ZTC: what ERR_EVENT_CAD_TIMEOUT stands for
   bool tx_hold;              // next_tx_time is a live hold (a stale stamp must not hold)
   bool wait_rx_end;           // deferred: retry once a reception ends
   uint32_t rx_end_seq_seen;   // getRxEndSeq() when the deferral began
@@ -252,6 +258,9 @@ class Dispatcher {
   void* _tx_queued_user_data;
   wake_callback_t _wake_cb;
   void* _wake_user_data;
+  uint32_t tx_wake_at;  // ZTC: when the armed TX wake fires
+  bool tx_wake_armed;
+  ForeignTail _foreign_tail;  // ZTC: bytes of a foreign frame past MAX_PACKET_PAYLOAD
 
   void processRecvPacket(Packet* pkt);
   void updateTxBudget();
@@ -268,6 +277,10 @@ protected:
 
   virtual void logRxRaw(float snr, float rssi, const uint8_t raw[], int len) { }   // custom hook
 
+  // ZTC: offers a received frame to a second protocol before it is parsed as
+  // MeshCore. Returns true when the frame was consumed.
+  virtual bool onRecvForeign(const uint8_t raw[], int len, float snr, float rssi) { return false; }
+
   virtual void logRx(Packet* packet, int len, float score) { }   // hooks for custom logging
   virtual void logTx(Packet* packet, int len) { }
   virtual void logTxFail(Packet* packet, int len) { }
@@ -275,6 +288,8 @@ protected:
 
   virtual uint32_t getCADFailRetryDelay() const;
   virtual uint32_t getCADFailMaxDuration() const;
+  // ZTC: contention delay for a foreign frame (Meshtastic TxWindow)
+  virtual uint32_t getForeignContentionDelay(const Packet* packet) { (void)packet; return getCADFailRetryDelay(); }
   // ZEPHCORE: ms since the last reception ended; 0 without a stamp or over 2 s old.
   uint32_t msSinceRxEnd(uint32_t now) const;
   virtual int getInterferenceThreshold() const { return 0; }    // disabled by default
@@ -311,9 +326,8 @@ protected:
   // this one should not transmit over it (forwarder role); checked before the
   // own-radio RX gate, so it never counts toward the stuck-radio recovery.
   virtual bool holdTxForOtherRadio(uint32_t /*now*/) { return false; }
-  void notifyTxQueued(uint32_t delay_ms) {
-    if (_tx_queued_cb) _tx_queued_cb(delay_ms, _tx_queued_user_data);
-  }
+  // ZTC: asks for a wake in delay_ms without letting a later schedule push back a sooner one.
+  void notifyTxQueued(uint32_t delay_ms);
 
 public:
   void begin();
@@ -328,6 +342,17 @@ public:
   Packet* obtainNewPacket();
   void releasePacket(Packet* packet);
   void sendPacket(Packet* packet, uint8_t priority, uint32_t delay_millis=0);
+  // ZTC: foreign-protocol queue and stats hooks
+  bool sendForeign(const uint8_t* frame, int len, uint8_t priority, uint32_t delay_millis=0,
+                   uint8_t tx_window=0, int8_t snr_x4=0);
+  int getForeignQueued() const;
+  static int payloadOnAir(const Packet* pkt) { return pkt->payload_len + (pkt->isForeign() ? pkt->transport_codes[0] : 0); }
+  uint32_t getForeignAirTime() const { return foreign_air_time; }
+  uint32_t getHeardForeignAirTime() const { return foreign_rx_air; }
+  const Packet* getOutboundInFlight() const { return outbound; }
+  int formatTxStalls(char* buf, int cap) const {
+    return mesh::formatTxStalls(buf, cap, stall_lbt, stall_rx, (uint32_t)_ms->getMillis());
+  }
 
   uint32_t getTotalAirTime() const { return total_air_time; }
   uint32_t getReceiveAirTime() const {return rx_air_time; }
@@ -340,6 +365,7 @@ public:
     n_sent_flood = n_sent_direct = n_recv_flood = n_recv_direct = 0;
     _err_flags = 0;
     resetLbtStats();  // ZEPHCORE: `clear stats` covers `get lbt.stats` too
+    stall_lbt = stall_rx = TxStall();  // ZTC
   }
 
   // ZEPHCORE: error flags and event-loop callbacks.
@@ -375,9 +401,11 @@ private:
   void onLbtRefused(uint32_t now, int len, uint32_t rx_seq);
   void waitForRxEnd(uint32_t rx_seq) { wait_rx_end = true; rx_end_seq_seen = rx_seq; }
   // Hold every transmit until t. The only writer of next_tx_time after begin().
-  void holdTxUntil(uint32_t t) { next_tx_time = t; tx_hold = true; }
+  void holdTxUntil(uint32_t t) { next_tx_time = t; tx_hold = true; tx_wake_armed = false; }  // ZTC: clear wake guard
+  void armNextScheduledTx(uint32_t now);  // ZTC
+  void recontendForeign(uint32_t now);    // ZTC: ADR 0019 hybrid (Meshtastic only)
   void noteTxAttempt(const Packet* pkt, const char* outcome, uint32_t retry_ms);
-  void checkRecv();
+  bool checkRecv();  // ZTC: true when a frame was heard
   void checkSend();
 };
 
