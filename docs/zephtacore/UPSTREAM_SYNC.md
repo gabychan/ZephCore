@@ -39,7 +39,7 @@ Every upstream-owned file modified by ZephtaCore must be listed here with its ju
 | `AGENTS.md` | Fork addendum pointing to ADR 0031 & this runbook | `docs/adr/ztc/0031-*`, `docs/zephtacore/UPSTREAM_SYNC.md` |
 | `docs/adr/README.md` | 1-line link to `ztc/README.md` | `docs/adr/ztc/README.md` |
 | `zephcore/CMakeLists.txt` | `include(zephtacore.cmake)` | `zephcore/zephtacore.cmake` |
-| `zephcore/zephtacore.cmake` | Compiles `cli_parse.cpp` and `helpers/meshtastic/*.cpp` under `ZEPHTACORE_MESHTASTIC` | Fork sidecar CMake |
+| `zephcore/zephtacore.cmake` | Compiles CLI sidecar, `MtKeyFile`, `RescueCopy`, `PowerPolicy`, `helpers/meshtastic/*`, `MtRelayPort`, `RepeaterMeshtastic`, `RepeaterRoom` | Fork sidecar CMake |
 | `zephcore/Kconfig` | `rsource "Kconfig.zephtacore"` & `ZEPHCORE_MAX_UNSYNCED_POSTS` virtual room dep | `zephcore/Kconfig.zephtacore` |
 | `tests/CMakeLists.txt` | `include(CMakeLists.ztc.cmake)` | `tests/CMakeLists.ztc.cmake` |
 | `zephcore/patches/zephyr/0003-lora-sx126x-native.patch` | Per-direction sync words & TX preamble in `sx126x.{h,c}` | `LoRaRadio.{h,cpp}` |
@@ -64,8 +64,11 @@ Every upstream-owned file modified by ZephtaCore must be listed here with its ju
 | `zephcore/adapters/datastore/{IdentityFile.cpp,ZephyrFsFormat.*,ZephyrDataStore.*}` & `RepeaterDataStore.*` | Unreadable identity guard, `format_keep_settings()`, `MtKeyFile`, `RescueCopy`, room identity | `MtKeyFile.*`, `RescueCopy.*`, `RescuePolicy.h` |
 | `zephcore/helpers/oled_power.c` | `DT_HAS_COMPAT_STATUS_OKAY` + `I2C_DT_SPEC_GET` | Upstream PR candidate |
 | `zephcore/adapters/board/zephyr_poweroff.{c,h}` & `app/PowerPolicy.{h,cpp}` | `zephcore_power_off_low_battery()`, `ZEPHCORE_BATTERY_WAKE` LPCOMP prep, `msUntilNextCheck()`, `AutoShutdownCli` | `AutoShutdownCli.h` (ADR 0017) |
+| `zephcore/app/RepeaterMesh.{h,cpp}` & `RepeaterUplink.cpp` | Meshtastic repeater hooks, `mc.fw.*` firewall, `#pong` ping bot, virtual room secondary identity, `mc.neighbors`, `zc.stats`/`zc.tx.stalls`, rescue note, `uplink` reply cap | `MtRelayPort.{h,cpp}`, `RepeaterMeshtastic.cpp`, `RepeaterRoom.cpp`, `PingBot.h`, `McFirewall.h`, `RxStats.h`, `VirtualRoom.h` |
+| `zephcore/app/RoomServerMesh.{h,cpp}` | Read-only guest reply/ACK, `timeSyncTick()` post/sync cursor shift, `zc.stats`/`zc.tx.stalls`, rescue hooks | `ZInfo.h`, `TxStall.h`, `MeshTimeSync.h` |
+| `zephcore/src/server_main_common.cpp` | Server `PowerPolicy` tick/wake (`ZEPHCORE_BATTERY_WAKE`) and `RescueCopy` boot sync/format preservation/command follow | `PowerPolicy.{h,cpp}`, `RescueCopy.{h,cpp}` |
 
-*(Updated as role implementations, UI, and tests are wired in `sync/1.18.3`.)*
+*(Sidecars in `zephcore/app/`: `MtRelayPort.{h,cpp}`, `RepeaterMeshtastic.cpp`, `RepeaterRoom.cpp`. Remaining companion/UI/board items will be added in `sync/1.18.3`.)*
 
 ---
 
@@ -85,4 +88,8 @@ Generic improvements currently carried in ZephtaCore that do not depend on Mesht
    - Remove duplicate `_last_rssi`/`_last_snr` write in `LoRaRadio::rxCallbackStatic()` (`RADIO-8`: single writer in `recvRaw()`).
 5. **`CommonCLI` `savePrefs()` error propagation + NaN-safe `saneRadio()` + boot buzzer restore (`a40d9d61`):** `bool savePrefs()` + `replyIfUnsaved()` so failed flash writes do not report `OK`, NaN-safe `freq` range check in `PrefsJson::saneRadio()`, and restoring `buzzer_quiet` in `boot_prefs.h`.
 6. **Storage safety fixes (`ZephyrFS`, `IdentityFile`):** Atomic `.tmp` + `fs_sync` + `fs_rename` commit in `ZephyrFS::open(..., "w")` and unreadable-file guards in `IdentityFile.cpp`.
-7. **Future generic feature candidates:** Byte-sized companion offline queue (ADR 0030), 510 contacts + PSRAM secret cache, pinned RX duty-cycle window unit tests (`1093b50e`), low-battery LPCOMP auto-shutdown/wake (ADR 0017), `RescueCopy` (ADR 0021).
+7. **Server & uplink polish:**
+   - `RoomServerMesh`: ACK and reply `"Error: room is read-only"` when a guest attempts to post so companion apps stop retrying (`c6e4958c` drops without ACK).
+   - `RoomServerMesh::timeSyncTick()`: shift `posts[k].post_timestamp`, `client->extra.room.sync_since`, and `push_post_timestamp` on a forward time-sync step.
+   - `RepeaterUplink`: bound `handleUplinkCommand()` replies with `cap` instead of `CLI_REPLY_SIZE`.
+8. **Future generic feature candidates:** Byte-sized companion offline queue (ADR 0030), 510 contacts + PSRAM secret cache, pinned RX duty-cycle window unit tests (`1093b50e`), low-battery LPCOMP auto-shutdown/wake (ADR 0017), `RescueCopy` (ADR 0021).

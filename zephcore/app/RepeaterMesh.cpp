@@ -594,6 +594,48 @@ void RepeaterMesh::sendFloodReply(mesh::Packet* packet, unsigned long delay_mill
   }
 }
 
+// ZTC: Ping bot channel lookup and handler
+int RepeaterMesh::searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channels[], int max_matches) {
+  if (!_prefs.ping.mc.enable || max_matches < 1 || hash[0] != _ping_channel.hash[0]) {
+    return 0;
+  }
+  channels[0] = _ping_channel;
+  return 1;
+}
+
+/* "<sender>: <text>" on the ping channel; the answer goes back as the same kind of channel text. */
+void RepeaterMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::GroupChannel& channel, uint8_t* data, size_t len) {
+  if (type != PAYLOAD_TYPE_GRP_TXT || len < 5 || (data[4] >> 2) != 0) {
+    return;
+  }
+  data[len] = 0;
+  char out[96];
+  const uint8_t hops = packet->getPathHashCount();
+  const ping::Heard heard = {hops, packet->_snr, (int16_t)_radio->getLastRSSI(),
+                             {packet->path, packet->getPathHashSize(), hops}};
+
+  if (ping::reply(_prefs.ping, _ping_stats.mc, ping::PROTO_MC, (const char*)&data[5], heard,
+                  ping::MeshCoreNames::lookup, &_mc_names,
+                  out, sizeof(out), &_ping_limit_mc, getRTCClock()->getCurrentTime()) == 0) {
+    return;
+  }
+  uint8_t temp[5 + sizeof(_prefs.node_name) + 2 + sizeof(out)];
+  const uint32_t timestamp = getRTCClock()->getCurrentTimeUnique();
+
+  memcpy(temp, &timestamp, 4);
+  temp[4] = 0;  // TXT_TYPE_PLAIN
+  int n = snprintf((char*)&temp[5], sizeof(temp) - 5, "%s: %s", _prefs.node_name, out);
+  mesh::Packet* pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, channel, temp, 5 + n);
+
+  if (pkt) {
+    _flood_is_reply = true;
+    sendFloodReply(pkt, SERVER_RESPONSE_DELAY, packet->getPathHashSize());
+    _flood_is_reply = false;
+  } else {
+    ping::unsent(_ping_stats.mc);
+  }
+}
+
 bool RepeaterMesh::allowPacketForward(const mesh::Packet *packet) {
   if (_prefs.disable_fwd) return false;
   if (packet->isRouteFlood()
@@ -660,7 +702,43 @@ bool RepeaterMesh::filterRecvFloodPacket(mesh::Packet* packet) {
     _shared.twins.noteReception(packet, pathHasSelf(packet), (uint32_t)_ms->getMillis());
   }
   if (FwdFilter::isAddressedTo(packet, self_id.pub_key[0])) return false;
-  return _filter.matches(packet);
+#if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_ROOM)
+  // ZTC: never filter a packet addressed to the virtual room identity either.
+  if (_prefs.vroom.enabled && _room_id_loaded &&
+      FwdFilter::isAddressedTo(packet, _room_id.pub_key[0])) return false;
+#endif
+  if (_filter.matches(packet)) return true;
+  // ZTC: mc.fw.* receive limits (off by default).
+  const uint32_t hash = fw::verdictKey(*packet);
+  bool dropped;
+  if (_firewall.screened(hash, dropped)) {
+    return dropped;
+  }
+  dropped = screenFlood(packet);
+  _firewall.noteScreened(hash, dropped);
+  return dropped;
+}
+
+bool RepeaterMesh::screenFlood(const mesh::Packet* packet) {
+  const uint32_t now = (uint32_t)_ms->getMillis();
+
+  if (_firewall.ruleDropped(_prefs.fw, fw::ruleOf(packet->getPayloadType()))) {
+    return true;
+  }
+  if (packet->getPayloadType() == PAYLOAD_TYPE_ADVERT && packet->payload_len >= PUB_KEY_SIZE) {
+    uint32_t key;
+    memcpy(&key, packet->payload, sizeof(key));
+    if (_firewall.advertInGap(_prefs.fw, key, now)) {
+      return true;
+    }
+  }
+  const uint8_t hops = packet->getPathHashCount();
+
+  if (hops == 0) {
+    return false;
+  }
+  const uint8_t size = packet->getPathHashSize();
+  return _firewall.hopOverRate(_prefs.fw, &packet->path[(hops - 1) * size], size, now);
 }
 
 // ZEPHCORE: ours. The filter state as one small file, replaced atomically.
@@ -719,6 +797,9 @@ void RepeaterMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len)
 // ZEPHCORE: ours. Packet logging through helpers/PacketLog.h.
 void RepeaterMesh::logRx(mesh::Packet* pkt, int len, float score) {
   packet_log_rx(getLogDateTime(), pkt, _radio->getLastRSSI(), score, _radio->getEstAirtimeFor(len));
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+  _mtport.noteAirtime((uint32_t)_ms->getMillis());  // ZTC
+#endif
   if (_logging) {
     LOG_INF("RX len=%d type=%d route=%s payload_len=%d SNR=%d RSSI=%d",
       len, pkt->getPayloadType(), pkt->isRouteDirect() ? "D" : "F",
@@ -733,6 +814,9 @@ void RepeaterMesh::logRx(mesh::Packet* pkt, int len, float score) {
 // ZEPHCORE: ours. Packet logging through helpers/PacketLog.h.
 void RepeaterMesh::logTx(mesh::Packet* pkt, int len) {
   packet_log_tx(getLogDateTime(), pkt);
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+  _mtport.noteAirtime((uint32_t)_ms->getMillis());  // ZTC
+#endif
   if (_logging) {
     LOG_INF("TX len=%d type=%d route=%s payload_len=%d",
       len, pkt->getPayloadType(), pkt->isRouteDirect() ? "D" : "F",
@@ -769,6 +853,14 @@ uint32_t RepeaterMesh::getDirectRetransmitDelay(const mesh::Packet* packet) {
 // ZEPHCORE: ours. Also records whether the packet was an unscoped flood; a
 // transport flood with code 0 is one, wildcard deny included (UPSTREAM_TRACKER 01f9293b).
 mesh::DispatcherAction RepeaterMesh::onRecvPacket(mesh::Packet* pkt) {
+  // ZTC: MeshCore RX observer for flood packets.
+  if (pkt->isRouteFlood()) {
+    const uint8_t hops = pkt->getPathHashCount();
+    const uint8_t size = pkt->getPathHashSize();
+
+    _rx_mc.heard(hops, hops ? &pkt->path[(hops - 1) * size] : nullptr, hops ? size : 0,
+                  (uint32_t)(k_uptime_get() / 1000));
+  }
   // Determine the request packet's region so sendFloodReply() can echo the same
   // scope. Runs for every packet (not just floods) so recv_pkt_region is cleared
   // for direct packets instead of inheriting the last flood's region.
@@ -885,19 +977,28 @@ void RepeaterMesh::onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, 
         const uint8_t* app_data, size_t app_data_len) {
   mesh::Mesh::onAdvertRecv(packet, id, timestamp, app_data, app_data_len);
 
+  /* ZTC: Only a verified advert opens its key's gap (mc.fw.gap). */
+  uint32_t key;
+  memcpy(&key, id.pub_key, sizeof(key));
+  _firewall.advertKept(_prefs.fw, key, (uint32_t)_ms->getMillis());
+
   /* Signature already verified by mesh::Mesh before this hook fires.
    * Skip share rebroadcasts — they replay stale stored adverts and would
    * churn the original sender's tenure. */
-  if (!isShare(packet)) {
-    _timesync.onAdvertHeard(id.pub_key, timestamp, packet->getPathHashCount(),
-          (uint32_t)(k_uptime_get() / 1000));
+  if (isShare(packet)) {
+    return;
   }
+  const uint8_t hops = packet->getPathHashCount();
 
-  if (packet->getPathHashCount() == 0 && !isShare(packet)) {
-    AdvertDataParser parser(app_data, app_data_len);
-    if (parser.isValid() && parser.getType() == ADV_TYPE_REPEATER) {
-      putNeighbour(id, timestamp, packet->getSNR());
-    }
+  _timesync.onAdvertHeard(id.pub_key, timestamp, hops, (uint32_t)(k_uptime_get() / 1000));
+  AdvertDataParser parser(app_data, app_data_len);
+  const bool repeater = parser.isValid() && parser.getType() == ADV_TYPE_REPEATER;
+
+  if (repeater && hops == 0) {
+    putNeighbour(id, timestamp, packet->getSNR());
+  }
+  if (ping::learnsName(repeater, parser.hasName() ? parser.getName() : nullptr)) {  // ZTC
+    _mc_names.note(id.pub_key, parser.getName(), timestamp);
   }
 }
 
@@ -1073,6 +1174,23 @@ void RepeaterMesh::onControlDataRecv(mesh::Packet* packet) {
         sendZeroHop(resp, 4 * getRNG()->nextInt(0, 5 * air / 2 + 1));  // apply random delay (widened x4), as multiple nodes can respond to this
       }
     }
+#if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_ROOM)
+    // ZTC: virtual Room Server discovery response (uses 1.18.3 airtime spread + 250ms stagger)
+    if (_prefs.vroom.enabled && _room_id_loaded &&
+        (filter & (1 << ADV_TYPE_ROOM)) != 0 && _prefs.discovery_mod_timestamp >= since) {
+      bool prefix_only = packet->payload[0] & 1;
+      uint8_t data[6 + PUB_KEY_SIZE];
+      data[0] = CTL_TYPE_NODE_DISCOVER_RESP | ADV_TYPE_ROOM;
+      data[1] = packet->_snr;
+      memcpy(&data[2], &tag, 4);
+      memcpy(&data[6], _room_id.pub_key, PUB_KEY_SIZE);
+      auto resp = createControlData(data, prefix_only ? 6 + 8 : 6 + PUB_KEY_SIZE);
+      if (resp) {
+        uint32_t air = _radio->getEstAirtimeFor(resp->getRawLength());
+        sendZeroHop(resp, 4 * getRNG()->nextInt(0, 5 * air / 2 + 1) + 250);
+      }
+    }
+#endif
   } else if (type == CTL_TYPE_NODE_DISCOVER_RESP && packet->payload_len >= 6) {
     uint8_t node_type = packet->payload[0] & 0x0F;
     if (node_type != ADV_TYPE_REPEATER) {
@@ -1131,7 +1249,11 @@ RepeaterMesh::RepeaterMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::Mil
     login_fail_limiter(shared.login_fail_limiter),
     _filter(shared.filter),
     telemetry(MAX_PACKET_PAYLOAD - 4),
-    _timesync(shared.timesync) {
+    _timesync(shared.timesync)
+#if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_ROOM)
+    , _room_login_fail_limiter(4, 180)  // ZTC
+#endif
+{
 
   _store = nullptr;
   last_millis = 0;
@@ -1174,6 +1296,18 @@ RepeaterMesh::RepeaterMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::Mil
   _uplink_next_status_at = 0;
   atomic_set(&_uplink_connect_pending, 0);
 #endif
+#if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_ROOM)
+  // ZTC: virtual room state init
+  _room_id_loaded = false;
+  _room_next_post_idx = 0;
+  _room_next_client_idx = 0;
+  _room_next_push = 0;
+  _room_dirty_acl_expiry = 0;
+  _room_next_local_advert = 0;
+  _room_next_flood_advert = 0;
+  _room_num_posted = 0;
+  _room_num_post_pushes = 0;
+#endif
 }
 
 // ZEPHCORE: ours. Zephyr storage and radio setup.
@@ -1184,6 +1318,14 @@ void RepeaterMesh::begin(RepeaterDataStore* store) {
    * begin() — the radio reads freq/bw/sf/cr through _prefs during
    * Mesh::begin() → Dispatcher::begin() → Radio::begin(). */
   mesh::Mesh::begin();
+  {
+    /* ZTC: A hashtag channel's secret is the first 16 bytes of SHA256 of its name. */
+    uint8_t digest[32];
+    mesh::Utils::sha256(digest, sizeof(digest), (const uint8_t*)PING_MC_CHANNEL, strlen(PING_MC_CHANNEL));
+    memset(&_ping_channel, 0, sizeof(_ping_channel));
+    memcpy(_ping_channel.secret, digest, 16);
+    mesh::Utils::sha256(_ping_channel.hash, sizeof(_ping_channel.hash), _ping_channel.secret, 16);
+  }
   /* last_timestamp is RAM only: every client starts at the boot clock less
    * REPLAY_BOOT_SLACK, so frames recorded before that do not run again after a
    * reboot (devdocs/lld/07-server-roles.md section 22). */
@@ -1209,10 +1351,17 @@ void RepeaterMesh::begin(RepeaterDataStore* store) {
     }
   }
 
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+  mtApplyPrefs();  // ZTC
+#endif
   updateAdvertTimer();
   updateFloodAdvertTimer();
 
   _board.setAdcMultiplier(_prefs.adc_multiplier);
+
+#if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_ROOM)
+  roomBegin();  // ZTC
+#endif
 
   LOG_INF("RepeaterMesh started: %s (freq=%.2f bw=%.0f sf=%d cr=%d)",
     _prefs.node_name, (double)_prefs.freq, (double)_prefs.bw, _prefs.sf, _prefs.cr);
@@ -1390,6 +1539,46 @@ void RepeaterMesh::formatNeighborsReply(char* reply, size_t cap) {
   }
 }
 
+// ZTC: "get mc.neighbors"
+#if MAX_NEIGHBOURS > 0
+namespace {
+class McNeighbours : public neighbours::List {
+public:
+  McNeighbours(const NeighbourInfo* n, const ping::MeshCoreNames& names, uint32_t now) : _n(n), _names(names), _now(now) {}
+  size_t size() const override { return MAX_NEIGHBOURS; }
+  bool key(size_t i, int8_t& snr_x4, uint32_t& age_s) const override {
+    snr_x4 = _n[i].snr;
+    age_s = _now > _n[i].heard_timestamp ? _now - _n[i].heard_timestamp : 0;
+    return _n[i].heard_timestamp != 0;
+  }
+  /* The name of its last advert, else the first 4 bytes of its key in hex. */
+  void row(size_t i, neighbours::Row& r) const override {
+    char name[neighbours::kNameMax + 1];
+
+    key(i, r.snr_x4, r.age_s);
+    if (ping::MeshCoreNames::lookup(const_cast<ping::MeshCoreNames*>(&_names), ping::PROTO_MC,
+                                    _n[i].id.pub_key, 3, name, sizeof(name)) == 1) {
+      neighbours::setRowName(r, name);
+    } else {
+      mesh::Utils::toHex(r.name, _n[i].id.pub_key, 4);
+    }
+  }
+private:
+  const NeighbourInfo* _n;
+  const ping::MeshCoreNames& _names;
+  uint32_t _now;
+};
+}
+#endif
+
+void RepeaterMesh::formatMcNeighbours(char* reply, size_t cap, size_t page, bool recent) {
+#if MAX_NEIGHBOURS > 0
+  neighbours::format(reply, cap, "MeshCore neighbors", McNeighbours(neighbours, _mc_names, getRTCClock()->getCurrentTime()), page, recent);
+#else
+  snprintf(reply, cap, "MeshCore neighbors: -none-");
+#endif
+}
+
 // ZEPHCORE: ours. NeighbourInfo::clear().
 void RepeaterMesh::removeNeighbor(const uint8_t* pubkey, int key_len) {
 #if MAX_NEIGHBOURS > 0
@@ -1439,6 +1628,11 @@ void RepeaterMesh::formatPacketStatsReply(char* reply) {
                getNumRecvFlood(), getNumRecvDirect());
 }
 
+// ZTC: The counters of "get zc.stats".
+void RepeaterMesh::fillZStats(zinfo::Stats& s) {
+  zinfo::fillStats(s, getRadioDriver(_radio), *this, *_mgr);
+}
+
 // ZEPHCORE: ours. Through RepeaterDataStore.
 void RepeaterMesh::saveIdentity(const mesh::LocalIdentity& new_id) {
   if (_store) {
@@ -1454,10 +1648,16 @@ void RepeaterMesh::clearStats() {
   resetStats();
   ((SimpleMeshTables *)getTables())->resetStats();
   _shared.twins_refused = 0;
+  // ZTC: rx observer counters
+  _rx_mc.clear();
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+  _rx_mt.clear();
+#endif
 }
 
 // ZEPHCORE: ours. Reply-header budget, blank lines, uplink and neighbour CLI.
 void RepeaterMesh::handleCommand(uint32_t sender_timestamp, char* command, char* reply) {
+  if (_store) _store->noteAdminCommand();  // ZTC: rescue copy follows what commands change
   if (region_load_active) {
     handleRegionLoadLine(sender_timestamp, command, reply);
     return;
@@ -1483,7 +1683,7 @@ void RepeaterMesh::handleCommand(uint32_t sender_timestamp, char* command, char*
   _cli.setReplyHeaderUsed(hdr_used);
 
 #if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_UPLINK) && IS_ENABLED(CONFIG_MQTT_LIB)
-  if (handleUplinkCommand(command, reply)) {
+  if (handleUplinkCommand(command, reply, _cli.replyCap(sender_timestamp))) {  // ZTC: cap
     return;
   }
 #endif
@@ -1577,10 +1777,16 @@ void RepeaterMesh::loop() {
     if (pkt) sendFloodScoped(default_scope, pkt, (uint32_t)0, _prefs.path_hash_mode + 1);
     updateFloodAdvertTimer();
     updateAdvertTimer();
+#if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_ROOM)
+    roomScheduleStaggeredAdvert(true);  // ZTC
+#endif
   } else if (next_local_advert && millisHasNowPassed(next_local_advert)) {
     mesh::Packet* pkt = createSelfAdvert();
     if (pkt) sendZeroHop(pkt);
     updateAdvertTimer();
+#if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_ROOM)
+    roomScheduleStaggeredAdvert(false);  // ZTC
+#endif
   }
 
   if (set_radio_at && millisHasNowPassed(set_radio_at)) {
@@ -1616,6 +1822,12 @@ void RepeaterMesh::loop() {
   }
 #endif
 
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+  mtTick();  // ZTC
+#endif
+#if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_ROOM)
+  roomLoop();  // ZTC
+#endif
   timeSyncTick();
 
   uint32_t now = k_uptime_get();
@@ -1633,7 +1845,7 @@ bool RepeaterMesh::savePrefs() {  // ZTC
   if (_store) {
     return _store->savePrefs(_prefs);
   }
-  return true;
+  return false;
 }
 
 void RepeaterMesh::freezeRadioParams(float freq, float bw, uint8_t sf, uint8_t cr) {
@@ -1737,11 +1949,23 @@ uint32_t RepeaterMesh::msUntilNextMaintenance() {
   }
 #endif
 
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+  // ZTC: Meshtastic periodic NodeInfo/telemetry deadline
+  uint32_t mt_at;
+  if (_mtport.nextAt(mt_at)) {
+    next = mesh::maintenanceSooner(next, mesh::maintenanceUntil(now, mt_at));
+  }
+#endif
+
   /* Mesh time sync evaluates at most every 15 min, and only when enabled. */
   if (_prefs.meshtimesync) {
     next = mesh::maintenanceSooner(
         next, _timesync.msUntilNextEval((uint32_t)(k_uptime_get() / 1000)));
   }
+
+#if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_ROOM)
+  next = mesh::maintenanceSooner(next, roomMsUntilNextMaintenance());  // ZTC
+#endif
 
   return next;
 }
@@ -1766,5 +1990,8 @@ void RepeaterMesh::timeSyncTick() {
       if (c->last_activity == 0) continue;
       c->last_activity += (uint32_t)delta;
     }
+#if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_ROOM)
+    roomTimeSyncShift(delta);  // ZTC
+#endif
   }
 }

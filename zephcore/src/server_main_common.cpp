@@ -24,6 +24,7 @@ LOG_MODULE_REGISTER(zephcore_server_main, CONFIG_ZEPHCORE_MAIN_LOG_LEVEL);
 #include <zephyr/sys/reboot.h>
 #include "oled_power.h"
 #include "boot_prefs.h"
+#include <app/PowerPolicy.h>  /* ZTC */
 
 /* BLE controller assert handler — BT is compiled even for the servers (via zephcore_common.conf) */
 #if IS_ENABLED(CONFIG_BT_CTLR_ASSERT_HANDLER)
@@ -47,7 +48,6 @@ extern "C" void bt_ctlr_assert_handle(char *file, uint32_t line)
 
 #include "server_main_common.h"
 #include "mesh_events.h"
-#include "../adapters/datastore/ZephyrFsFormat.h"
 #include <helpers/LoopWakeStats.h>
 #include <helpers/pm_sleep_guard.h>
 #include <Serial.h>
@@ -323,6 +323,14 @@ static void maintenance_timer_fn(struct k_timer *timer)
 	k_event_post(&mesh_events, MESH_EVENT_MAINTENANCE);
 }
 
+/* ZTC: low-battery auto-shutdown policy on battery-wake hardware. */
+#if defined(ZEPHCORE_LORA) && IS_ENABLED(CONFIG_ZEPHCORE_BATTERY_WAKE)
+#define SERVER_POWER_POLICY 1
+static PowerPolicy &power_policy(void);
+#else
+#define SERVER_POWER_POLICY 0
+#endif
+
 /* Ask the mesh for its soonest pending deadline and arm the one-shot for it,
  * after every loop pass. The backstop is a ceiling on the wait, so it must
  * stay well above the shortest recurring deadline. */
@@ -337,6 +345,9 @@ static void arm_maintenance_wake(void)
 		if (server_role->mesh_b) {
 			next = mesh::maintenanceSooner(next, server_role->mesh_b->msUntilNextMaintenance());
 		}
+#if SERVER_POWER_POLICY
+		next = MIN(next, power_policy().msUntilNextCheck());  /* ZTC */
+#endif
 
 		if (next < delay) {
 			delay = next;
@@ -538,6 +549,19 @@ static void apply_radio_prefs(mesh::LoRaRadio &radio, NodePrefs *prefs, CommonCL
 }
 #endif
 
+#if SERVER_POWER_POLICY
+/* ZTC: Low-battery auto-shutdown, as on the companion, only where the board wakes
+ * itself when the battery recovers (a node with no button in reach would stay
+ * off). No app to notify and no v-contact. Set by server_main(), whose frame
+ * lives as long as the node. */
+static PowerPolicy *s_power_policy;
+
+static PowerPolicy &power_policy(void)
+{
+	return *s_power_policy;
+}
+#endif
+
 /* Server event loop */
 static void server_event_loop(void)
 {
@@ -614,6 +638,11 @@ static void server_event_loop(void)
 
 		/* A maintenance deadline came due — run the time-based work too. */
 		if (events & MESH_EVENT_MAINTENANCE) {
+#if SERVER_POWER_POLICY
+			if (server_role) {  /* ZTC */
+				power_policy().tick();
+			}
+#endif
 #ifdef ZEPHCORE_LORA
 			/* Drive loop() so time-based actions (advert timers,
 			 * tempradio set/revert, contacts flush, uplink status)
@@ -643,6 +672,9 @@ static void server_event_loop(void)
 #endif
 #endif /* ZEPHCORE_HAS_UI */
 		}
+
+		/* ZTC: The rescue copy follows what this pass's commands changed. */
+		data_store.followRescueCopy();
 
 		/* Re-arm for the soonest deadline this pass left behind.  Done for
 		 * every wake, not just maintenance ones: a CLI command, an inbound
@@ -689,11 +721,15 @@ int server_main(const ServerRole &role)
 	}
 #endif
 
+	/* ZTC: Open NVS rescue copy before role check / first-boot format. */
+	data_store.openRescueCopy();
+
 	/* First boot on a volume that is not this role's: erase everything (LittleFS,
-	 * bond NVS, QSPI). Self-limiting: this boot writes the role's data. */
+	 * bond NVS, QSPI, and the settings NVS unless it holds a rescue copy).
+	 * Self-limiting: this boot writes the role's data. */
 	if (!data_store.hasRoleData()) {
 		LOG_WRN("Volume holds no data for this role - formatting before first boot");
-		if (!zephcore_fs_format_all(nullptr)) {
+		if (!data_store.formatForFirstBoot()) {  /* ZTC: preserves NVS rescue copy */
 			LOG_ERR("First-boot format failed - /lfs is not mounted");
 		}
 	}
@@ -749,6 +785,11 @@ int server_main(const ServerRole &role)
 
 #ifdef ZEPHCORE_LORA
 	server_role = &role;
+#if SERVER_POWER_POLICY
+	PowerPolicy policy(zephyr_board, *role.prefs, {});  /* ZTC */
+
+	s_power_policy = &policy;
+#endif
 
 	/* Initialize mesh event object BEFORE begin() — radio callbacks post events */
 	k_event_init(&mesh_events);
@@ -764,6 +805,9 @@ int server_main(const ServerRole &role)
 	role.mesh_b->setTxQueuedCallback(tx_queued_callback, &tx_drain_work_b);
 	role.mesh_b->setWakeCallback(wake_callback, nullptr);
 #endif
+
+	/* ZTC: Lost files come back from the rescue copy before anything loads them. */
+	data_store.syncRescueCopyAtBoot(rtc_clock.getCurrentTime());
 
 	/* Load or generate identity BEFORE begin(). First-boot keygen runs
 	 * the layered entropy mixer + Ed25519 derive + reserved-prefix

@@ -159,6 +159,9 @@ protected:
   int formatLbtStats(char* buf, int cap) override {
     return formatLbtStatus(buf, cap);
   }
+  int formatTxStallStatus(char* buf, int cap) override {  // ZTC
+    return formatTxStalls(buf, cap);
+  }
   void applyCadPrefs() override {
     _radio->setCadParams(_prefs.cad_auto != 0, _prefs.cad_offset,
                          _prefs.probe_interval, _prefs.cad_busycap,
@@ -209,6 +212,7 @@ public:
   // CommonCLICallbacks
   void applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, int timeout_mins) override;
   bool formatFileSystem() override;
+  void formatRescueReply(char* reply, size_t cap) override { if (_store) _store->formatRescueReply(reply, cap); }  // ZTC
   void sendSelfAdvertisement(int delay_millis, bool flood) override;
   void updateAdvertTimer() override;
   void updateFloodAdvertTimer() override;
@@ -225,6 +229,7 @@ public:
   void formatStatsReply(char *reply) override;
   void formatRadioStatsReply(char *reply) override;
   void formatPacketStatsReply(char *reply) override;
+  void fillZStats(zinfo::Stats &s) override;  // ZTC
   void startRegionsLoad() override;
   bool saveRegions() override;
   void onDefaultRegionChanged(const RegionEntry* r) override;

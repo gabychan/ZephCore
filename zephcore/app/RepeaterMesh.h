@@ -8,6 +8,7 @@
 #include <mesh/StaticPoolPacketManager.h>
 #include <mesh/SimpleMeshTables.h>
 #include <helpers/MeshTimeSync.h>
+#include <helpers/NeighbourList.h>  // ZTC
 #include <helpers/NodePrefs.h>
 #include "RepeaterDataStore.h"
 #if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_UPLINK)
@@ -27,6 +28,12 @@
 #include <helpers/ReplyEchoGuard.h>
 #include <helpers/FwdFilter.h>
 #include <helpers/TwinGuard.h>
+// ZTC: Meshtastic relay port and firewall
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+#include <helpers/meshtastic/MtBridge.h>
+#include "MtRelayPort.h"
+#include <helpers/meshtastic/MtFirewall.h>
+#endif
 
 struct RepeaterStats {
   uint16_t batt_milli_volts;
@@ -84,6 +91,30 @@ struct NeighbourInfo {
   #else
     #define MAX_NEIGHBOURS  50
   #endif
+#endif
+
+// ZTC: virtual Room Server post buffer inside Repeater
+#if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_ROOM)
+#if !defined(MAX_UNSYNCED_POSTS) && defined(CONFIG_ZEPHCORE_MAX_UNSYNCED_POSTS)
+  #define MAX_UNSYNCED_POSTS  CONFIG_ZEPHCORE_MAX_UNSYNCED_POSTS
+#endif
+#ifndef MAX_UNSYNCED_POSTS
+  #define MAX_UNSYNCED_POSTS  32
+#endif
+#ifndef MAX_POST_TEXT_LEN
+  #define MAX_POST_TEXT_LEN   (160 - 9)
+#endif
+struct RoomPostInfo {
+  mesh::Identity author;
+  uint32_t post_timestamp;
+  char text[MAX_POST_TEXT_LEN + 1];
+
+  void clear() {
+    author = mesh::Identity();
+    post_timestamp = 0;
+    memset(text, 0, sizeof(text));
+  }
+};
 #endif
 
 /* ZEPHCORE: the state one node identity keeps however many radios it drives.
@@ -147,6 +178,63 @@ class RepeaterMesh : public mesh::Mesh, public CommonCLICallbacks {
   FwdFilter& _filter;              // ZEPHCORE: flood blacklists, off until unlocked (LLD 07 section 25)
   uint32_t pending_discover_tag;
   unsigned long pending_discover_until;
+// ZTC: Meshtastic side, ping bot, firewall, rx stats and virtual room
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+  // Zephtacore: the Meshtastic side of the repeater (RepeaterMeshtastic.cpp).
+  struct MtSink : mt::Sink {
+    explicit MtSink(RepeaterMesh& mesh) : m(mesh) {}
+    void onText(uint8_t channel_id, uint32_t from, uint32_t to, uint32_t id, uint32_t reply_id, const char* text,
+                size_t len, int8_t snr_x4, uint8_t hops, uint8_t relay) override;
+    RepeaterMesh& m;
+    void onNodeInfo(uint32_t from, const mt::User& user) override;
+    void onPosition(uint32_t, const mt::Position&) override {}
+    void onNodeInfoRequest(const mt::NodeInfoAsk& ask) override;
+    void onDirectText(uint32_t from, uint32_t id, uint32_t reply_id, bool want_ack, const char* text, size_t len,
+                      int8_t snr_x4, uint8_t hops, uint8_t ack_hops) override;
+    void onDirectRepeat(uint32_t from, uint32_t id) override;
+    void onAck(uint32_t from, uint32_t request_id, uint32_t error_reason) override;
+    void onAckForAck(uint32_t from, uint32_t request_id) override;
+    void onNakDue(const mt::Nak& nak) override;
+    void onTraceRequest(const mt::TraceAsk& ask) override;
+    void onPositionRequest(const mt::PositionAsk& ask) override;
+    void onTraceAnswer(const mt::TraceAnswer& answer) override;
+    bool peerKey(uint32_t node, uint8_t key[32]) override;
+  };
+  mt::Bridge _mt{MtRelayPort::aesBlock};
+  MtRelayPort _mtport{*this, _mt};
+  MtSink _mt_sink{*this};
+  struct MtSource : MtRelayPort::Source {
+    explicit MtSource(RepeaterMesh& mesh) : m(mesh) {}
+    bool position(mt::Position& pos) override;
+    bool metrics(mt::DeviceMetrics& d) override;
+    RepeaterMesh& m;
+    uint32_t at = 0, last_tx = 0, last_rx = 0;  // millis and air times at the last metrics
+  };
+  MtSource _mt_source{*this};
+  bool _mt_ready = false;
+  void mtApplyPrefs();
+  void mtSetChannels();
+  void mtStoreKey(uint32_t node, const uint8_t key[32]);
+  void mtSendAck(uint32_t to, uint32_t request_id, uint8_t hop_limit);
+  void mtPing(const char* text, size_t len, uint32_t id, int8_t snr_x4, uint8_t hops, uint8_t relay, bool relayed);
+  void mtTick();
+  void mtFormatStats(char* reply, size_t cap) const;
+  void mtStartTrace(const char* target, char* reply, size_t cap);
+  void mtFormatTrace(char* reply, size_t cap) const;
+  void mtFormatNeighbours(char* reply, size_t cap, size_t page, bool recent) const;
+#endif
+  mesh::GroupChannel _ping_channel;  // PING_MC_CHANNEL
+  ping::MeshCoreNames _mc_names;  // repeater adverts: ping hops and neighbours
+  ping::Stats _ping_stats = {};
+  RateLimiter _ping_limit_mc{ping::kAnswersPerWindow, ping::kAnswerWindowS};
+  RateLimiter _ping_limit_mt{ping::kAnswersPerWindow, ping::kAnswerWindowS};
+  fw::Firewall _firewall;
+  rxstats::Observer _rx_mc;
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+  fw::Firewall _mt_firewall;
+  mt::FwScreen _mt_screen{_mt_firewall, _prefs.mtfw};
+  rxstats::Observer _rx_mt;
+#endif
   bool region_load_active;
   unsigned long dirty_contacts_expiry;
 #if MAX_NEIGHBOURS
@@ -175,6 +263,41 @@ class RepeaterMesh : public mesh::Mesh, public CommonCLICallbacks {
   // Set by the MQTT CONNACK callback (publisher thread), drained on the main
   // thread in maintenanceLoop().
   atomic_t _uplink_connect_pending;
+#endif
+// ZTC: virtual Room Server state
+#if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_ROOM)
+  mesh::LocalIdentity _room_id;
+  bool _room_id_loaded;
+  ClientACL _room_acl{"/room_acl"};
+  int _room_matching_peers[MAX_CLIENTS];
+  RoomPostInfo _room_posts[MAX_UNSYNCED_POSTS];
+  int _room_next_post_idx;
+  int _room_next_client_idx;
+  unsigned long _room_next_push;
+  unsigned long _room_dirty_acl_expiry;
+  unsigned long _room_next_local_advert;
+  unsigned long _room_next_flood_advert;
+  uint16_t _room_num_posted;
+  uint16_t _room_num_post_pushes;
+  RateLimiter _room_login_fail_limiter;
+
+  void roomBegin();
+  bool roomEnsureIdentity();
+  void roomLoadAcl();
+  void roomSaveAcl();
+  void roomLoop();
+  uint32_t roomMsUntilNextMaintenance();
+  void roomTimeSyncShift(int64_t delta);
+  mesh::Packet* roomCreateSelfAdvert();
+  void roomSendSelfAdvert(int delay_millis, bool flood);
+  void roomScheduleStaggeredAdvert(bool flood);
+  void roomOnAccessChanged();
+  void roomAddPost(const mesh::Identity& author, const char* postData);
+  void roomPushPostToClient(ClientInfo* client, RoomPostInfo& post);
+  uint8_t roomGetUnsyncedCount(ClientInfo* client) const;
+  bool roomProcessAck(const uint8_t* data);
+  int roomHandleRequest(ClientInfo* sender, uint32_t sender_timestamp, uint8_t* payload, size_t payload_len);
+  bool roomHandleCommand(uint32_t sender_timestamp, const char* command, char* reply);
 #endif
 
   void putNeighbour(const mesh::Identity& id, uint32_t timestamp, float snr);
@@ -220,6 +343,7 @@ protected:
   // checks and before it records the packet (request limit, twin guard).
   virtual bool roleAllowsForward(const mesh::Packet* packet) { (void)packet; return true; }
   bool filterRecvFloodPacket(mesh::Packet* packet) override;  // ZEPHCORE
+  bool screenFlood(const mesh::Packet* packet);  // ZTC
   const char* getLogDateTime() override;
   void logRxRaw(float snr, float rssi, const uint8_t raw[], int len) override;
 
@@ -248,6 +372,9 @@ protected:
   int formatLbtStats(char* buf, int cap) override {
     return formatLbtStatus(buf, cap);
   }
+  int formatTxStallStatus(char* buf, int cap) override {  // ZTC
+    return formatTxStalls(buf, cap);
+  }
   uint8_t getLbtCadSymbols() override { return _radio->getLbtCadSymbols(); }
   bool setLbtCadSymbols(uint8_t n) override { return _radio->setLbtCadSymbols(n); }
   void applyCadPrefs() override {
@@ -270,17 +397,32 @@ protected:
 
   void onAnonDataRecv(mesh::Packet* packet, const uint8_t* secret, const mesh::Identity& sender, uint8_t* data, size_t len) override;
   int searchPeersByHash(const uint8_t* hash) override;
+  // ZTC: MeshCore ping bot channel
+  int searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channels[], int max_matches) override;
+  void onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::GroupChannel& channel, uint8_t* data, size_t len) override;
   void getPeerSharedSecret(uint8_t* dest_secret, int peer_idx) override;
   void onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, uint32_t timestamp, const uint8_t* app_data, size_t app_data_len);
   void onPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender_idx, const uint8_t* secret, uint8_t* data, size_t len) override;
   bool onPeerPathRecv(mesh::Packet* packet, int sender_idx, const uint8_t* secret, uint8_t* path, uint8_t path_len, uint8_t extra_type, uint8_t* extra, uint8_t extra_len) override;
   void onControlDataRecv(mesh::Packet* packet) override;
+// ZTC: secondary identity (virtual Room Server)
+#if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_ROOM)
+  const mesh::LocalIdentity* getSecondaryIdentity() const override {
+    return (_prefs.vroom.enabled && _room_id_loaded) ? &_room_id : nullptr;
+  }
+  int searchSecondaryPeersByHash(const uint8_t* hash) override;
+  void getSecondaryPeerSharedSecret(uint8_t* dest_secret, int peer_idx) override;
+  void onSecondaryPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender_idx, const uint8_t* secret, uint8_t* data, size_t len) override;
+  bool onSecondaryPeerPathRecv(mesh::Packet* packet, int sender_idx, const uint8_t* secret, uint8_t* path, uint8_t path_len, uint8_t extra_type, uint8_t* extra, uint8_t extra_len) override;
+  void onSecondaryAnonDataRecv(mesh::Packet* packet, const uint8_t* secret, const mesh::Identity& sender, uint8_t* data, size_t len) override;
+  void onAckRecv(mesh::Packet* packet, uint32_t ack_crc) override;
+#endif
 
   void sendFloodReply(mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size);
 
 #if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_UPLINK)
   // ZEPHCORE: MQTT uplink (app/RepeaterUplink.cpp).
-  bool handleUplinkCommand(const char *command, char *reply);
+  bool handleUplinkCommand(const char *command, char *reply, size_t cap);  // ZTC: cap
   void markUplinkRebootRequired() { _uplink_reboot_required = true; }
   bool isUplinkEnabled() const { return (_uplink_creds._reserved[0] & 0x01) != 0; }
   void setUplinkEnabled(bool en) {
@@ -319,6 +461,17 @@ public:
   // CommonCLICallbacks
   void applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, int timeout_mins) override;
   bool formatFileSystem() override;
+  void formatRescueReply(char* reply, size_t cap) override { if (_store) _store->formatRescueReply(reply, cap); }  // ZTC
+#if IS_ENABLED(CONFIG_ZEPHCORE_REPEATER_ROOM)
+  bool handleVRoomCommand(uint32_t sender_timestamp, const char* command, char* reply) override {  // ZTC
+    return roomHandleCommand(sender_timestamp, command, reply);
+  }
+  void onNodeNameChanged() override {  // ZTC
+    if (_prefs.vroom.enabled && _room_id_loaded) {
+      roomSendSelfAdvert(2000, true);
+    }
+  }
+#endif
   void sendSelfAdvertisement(int delay_millis, bool flood) override;
   void updateAdvertTimer() override;
   void updateFloodAdvertTimer() override;
@@ -334,6 +487,7 @@ public:
   void formatStatsReply(char *reply) override;
   void formatRadioStatsReply(char *reply) override;
   void formatPacketStatsReply(char *reply) override;
+  void fillZStats(zinfo::Stats &s) override;  // ZTC
   void startRegionsLoad() override;
   bool saveRegions() override;
   void onDefaultRegionChanged(const RegionEntry* r) override;
@@ -355,6 +509,33 @@ public:
   bool configSideDetectors(const uint8_t* sfs, uint8_t num) override;
 
   // ZEPHCORE: CommonCLICallbacks additions.
+// ZTC: Meshtastic, ping bot, firewall, rx stats and foreign callbacks
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+  bool mtStandalone() const override { return true; }
+  void onMtPrefsChanged() override { mtApplyPrefs(); }
+  const char* sendMtNodeInfo() override;
+  void formatMtStatsReply(char* reply, size_t cap) override { mtFormatStats(reply, cap); }
+  void formatMtNeighbours(char* reply, size_t cap, size_t page, bool recent) override { mtFormatNeighbours(reply, cap, page, recent); }
+  void startMtTrace(const char* target, char* reply, size_t cap) override { mtStartTrace(target, reply, cap); }
+  void formatMtTrace(char* reply, size_t cap) override { mtFormatTrace(reply, cap); }
+#endif
+  void formatMcNeighbours(char* reply, size_t cap, size_t page, bool recent) override;
+  ping::Stats* pingStats() override { return &_ping_stats; }
+  fw::Firewall* firewall(bool meshtastic) override {
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+    if (meshtastic) return &_mt_firewall;
+#endif
+    return meshtastic ? nullptr : &_firewall;
+  }
+  rxstats::Observer* rxStats(bool meshtastic) override {
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+    if (meshtastic) return &_rx_mt;
+#endif
+    return meshtastic ? nullptr : &_rx_mc;
+  }
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+  void onPingPrefsChanged() override { mtSetChannels(); }
+#endif
   uint32_t getDefaultGpsIntervalSec() const override { return CONFIG_ZEPHCORE_REPEATER_GPS_INTERVAL_SEC; }
   void freezeRadioParams(float freq, float bw, uint8_t sf, uint8_t cr) override;
   bool setFemRxGain(bool enable) override;
@@ -373,4 +554,8 @@ public:
   // uplink status, time sync) into the base maintenance deadline, so the event
   // loop arms one wake for loop() and maintenanceLoop().
   uint32_t msUntilNextMaintenance() override;
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
+  bool onRecvForeign(const uint8_t raw[], int len, float snr, float rssi) override;  // ZTC
+  uint32_t getForeignContentionDelay(const mesh::Packet* packet) override { return _mtport.contentionDelay(*packet); }  // ZTC
+#endif
 };

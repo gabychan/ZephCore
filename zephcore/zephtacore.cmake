@@ -28,10 +28,23 @@ endif()
 
 if(CONFIG_ZEPHTACORE_MESHTASTIC)
   target_sources(app PRIVATE
+    app/MtRelayPort.cpp
     helpers/meshtastic/MtWire.cpp
     helpers/meshtastic/MtBridge.cpp
     helpers/meshtastic/MtTrace.cpp
     helpers/meshtastic/MtPki.cpp
     helpers/meshtastic/MtConfig.cpp
+  )
+endif()
+
+if(CONFIG_ZEPHTACORE_MESHTASTIC AND CONFIG_ZEPHCORE_ROLE_REPEATER)
+  target_sources(app PRIVATE
+    app/RepeaterMeshtastic.cpp
+  )
+endif()
+
+if(CONFIG_ZEPHCORE_REPEATER_ROOM AND CONFIG_ZEPHCORE_ROLE_REPEATER)
+  target_sources(app PRIVATE
+    app/RepeaterRoom.cpp
   )
 endif()
