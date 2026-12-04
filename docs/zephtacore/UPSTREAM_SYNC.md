@@ -67,8 +67,12 @@ Every upstream-owned file modified by ZephtaCore must be listed here with its ju
 | `zephcore/app/RepeaterMesh.{h,cpp}` & `RepeaterUplink.cpp` | Meshtastic repeater hooks, `mc.fw.*` firewall, `#pong` ping bot, virtual room secondary identity, `mc.neighbors`, `zc.stats`/`zc.tx.stalls`, rescue note, `uplink` reply cap | `MtRelayPort.{h,cpp}`, `RepeaterMeshtastic.cpp`, `RepeaterRoom.cpp`, `PingBot.h`, `McFirewall.h`, `RxStats.h`, `VirtualRoom.h` |
 | `zephcore/app/RoomServerMesh.{h,cpp}` | Read-only guest reply/ACK, `timeSyncTick()` post/sync cursor shift, `zc.stats`/`zc.tx.stalls`, rescue hooks | `ZInfo.h`, `TxStall.h`, `MeshTimeSync.h` |
 | `zephcore/src/server_main_common.cpp` | Server `PowerPolicy` tick/wake (`ZEPHCORE_BATTERY_WAKE`) and `RescueCopy` boot sync/format preservation/command follow | `PowerPolicy.{h,cpp}`, `RescueCopy.{h,cpp}` |
+| `zephcore/helpers/LoRaConfig.h` & `zephcore/Kconfig` | Meshtastic CR=6 default, byte-budget `ZEPHCORE_OFFLINE_QUEUE_BYTES` (ADR 0030), `DT_HAS_COMPAT` `ZEPHCORE_UI_JOYSTICK` | `zephcore/Kconfig` |
+| `zephcore/app/CompanionCLI.h`, `CompanionMesh.{h,cpp}`, `VContact.cpp`, `src/main_companion.cpp` | Byte-budget `OfflineQueue`, `mc.neighbors`, `#pong`, MT channels (`CompanionMeshtastic`), `ZCommand`, notice stream | `CompanionMeshtastic.cpp`, `OfflineQueue.h`, `McNeighbours.h` |
+| `zephcore/helpers/ui*/` (`display.*`, `ui_pages.*`, `ui_task.*`, `ui_mesh_actions.cpp`, `joystick_ui_hooks.cpp`, `ui_headless_stubs.c`) | Repeater/companion dashboard metrics, Meshtastic node count & packet summary | `helpers/ui/ui_dash.h` |
+| `zephcore/CMakeLists.txt`, `cmake/zephyr_patches.cmake`, `scripts/board_manifest.py`, `boards/*` | Auto-enabled `wifi_companion_zephtacore` & `zephcore,companion-uart` confs, patch lock, `zephtacore` manifest variant, 510 contacts, LPCOMP battery-wake, I2C BMP388 guard | `boards/common/zephtacore*.conf`, `wifi_companion_*` |
 
-*(Sidecars in `zephcore/app/`: `MtRelayPort.{h,cpp}`, `RepeaterMeshtastic.cpp`, `RepeaterRoom.cpp`. Remaining companion/UI/board items will be added in `sync/1.18.3`.)*
+*(Sidecars in `zephcore/app/`: `MtRelayPort.{h,cpp}`, `RepeaterMeshtastic.cpp`, `RepeaterRoom.cpp`, `CompanionMeshtastic.cpp`.)*
 
 ---
 
@@ -92,4 +96,9 @@ Generic improvements currently carried in ZephtaCore that do not depend on Mesht
    - `RoomServerMesh`: ACK and reply `"Error: room is read-only"` when a guest attempts to post so companion apps stop retrying (`c6e4958c` drops without ACK).
    - `RoomServerMesh::timeSyncTick()`: shift `posts[k].post_timestamp`, `client->extra.room.sync_since`, and `push_post_timestamp` on a forward time-sync step.
    - `RepeaterUplink`: bound `handleUplinkCommand()` replies with `cap` instead of `CLI_REPLY_SIZE`.
-8. **Future generic feature candidates:** Byte-sized companion offline queue (ADR 0030), 510 contacts + PSRAM secret cache, pinned RX duty-cycle window unit tests (`1093b50e`), low-battery LPCOMP auto-shutdown/wake (ADR 0017), `RescueCopy` (ADR 0021).
+8. **Build, DTS & board ergonomics:**
+   - `cmake/zephyr_patches.cmake`: `file(LOCK ...)` guard so concurrent `west build` invocations sharing one Zephyr checkout do not race on patch application.
+   - `boards/common/sensors-i2c.dtsi` (+ `lilygo_techo.dts`): do not auto-probe `bosch,bmp388` at `0x77` because its Zephyr driver soft-resets `0x7E` before reading chip ID.
+   - `CMakeLists.txt` + `thinknode_m9/board.overlay`: `zephcore,companion-uart` chosen node auto-enabling `serial_companion.conf`.
+   - `zephcore/Kconfig` + `gat562_30s` / `wio_tracker_l1_1w` Kconfigs: `ZEPHCORE_UI_JOYSTICK` default driven from `$(dt_nodelabel_enabled,joystick_up)`.
+9. **Future generic feature candidates:** Byte-sized companion offline queue (ADR 0030), 510 contacts + PSRAM secret cache, pinned RX duty-cycle window unit tests (`1093b50e`), low-battery LPCOMP auto-shutdown/wake on `gat562_30s` & `promicro_sx1262` (ADR 0017), `RescueCopy` (ADR 0021).
