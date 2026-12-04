@@ -6,6 +6,7 @@
 #include "LoRaRadio.h"
 #include "radio_common.h"
 #include "pm_sleep_guard.h"
+#include <zephyr/drivers/lora/zc_lora_timing.h>  /* ZTC: zc_lora_rx_duty_window */
 #include <mesh/MeshCore.h>   /* MAX_TRANS_UNIT */
 #include <zephyr/kernel.h>
 #include <zephyr/random/random.h>
@@ -41,12 +42,61 @@ static uint16_t rxDutyDetectSymbols(uint8_t sf)
 	return (sf >= 7) ? d : (uint16_t)(d + 4);
 }
 
+/* ZTC: Meshtastic's sub-GHz preamble and dual-protocol sync-word helpers */
+static constexpr uint16_t kMeshtasticPreambleLen = 16;
+
+void LoRaRadio::applySyncWords()
+{
+	if (!IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC) || !_ops.set_sync_words) {
+		return;
+	}
+	_ops.set_sync_words(_dev, atomic_get(&_mt_listen) ? SyncKind::HybridRx : SyncKind::MeshCore,
+			    _tx_foreign ? SyncKind::Meshtastic : SyncKind::MeshCore);
+}
+
+bool LoRaRadio::supportsForeign() const
+{
+	return IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC) && _ops.set_sync_words && _ops.set_tx_preamble_len;
+}
+
+void LoRaRadio::setMtListen(bool on)
+{
+	if (atomic_set(&_mt_listen, on ? 1 : 0) == (on ? 1 : 0)) {
+		return;
+	}
+	LOG_INF("rx sync word: %s", on ? "MeshCore and Meshtastic" : "MeshCore");
+	atomic_set(&_rx_word_pending, 1);
+	applyPendingRxWord();
+}
+
+void LoRaRadio::applyPendingRxWord()
+{
+	if (!atomic_get(&_rx_word_pending) || !atomic_cas(&_tx_active, 0, 1)) {
+		return;
+	}
+	atomic_set(&_rx_word_pending, 0);
+	if (atomic_get(&_in_recv_mode)) {
+		hwCancelReceive();
+		atomic_set(&_in_recv_mode, 0);
+		startReceive();
+	}
+	atomic_set(&_tx_active, 0);
+}
+
+void LoRaRadio::applyTxPreamble()
+{
+	if (!IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC) || !_ops.set_tx_preamble_len) {
+		return;
+	}
+	_ops.set_tx_preamble_len(_dev, _tx_foreign ? kMeshtasticPreambleLen : 0);
+}
+
 /* ── Constructor ─────────────────────────────────────────────── */
 
 LoRaRadio::LoRaRadio(const struct device *lora_dev, MainBoard &board)
 	: _ops(kLoRaRadioOps),
 	  _dev(lora_dev), _prefs(nullptr), _board(&board),
-	  _in_recv_mode(0), _tx_active(0), _tx_complete(0),
+	  _in_recv_mode(0), _tx_active(0), _tx_complete(0), _tx_refusal(0),
 	  _last_rssi(0), _last_snr(0),
 	  _rx_head(0), _rx_tail(0),
 	  _calibration_threshold(0),
@@ -160,9 +210,12 @@ void LoRaRadio::txWaitThreadFn(void *p1, void *p2, void *p3)
 			if (result >= 0) {
 				atomic_set(&self->_tx_complete, 1);
 			}
+			/* ZTC: startReceive() applies the latest _mt_listen word */
+			atomic_set(&self->_rx_word_pending, 0);
 			self->_board->onAfterTransmit();
 			self->startReceive();
 			atomic_set(&self->_tx_active, 0);
+			self->applyPendingRxWord();
 			if (self->_tx_done_cb) {
 				self->_tx_done_cb(self->_tx_done_cb_user_data);
 			}
@@ -175,9 +228,18 @@ void LoRaRadio::txWaitThreadFn(void *p1, void *p2, void *p3)
 		if (ret == -EAGAIN) {
 			LOG_ERR("TX wait: TIMEOUT after %u ms (len=%u) — packet lost",
 				budget_ms, (unsigned)self->_tx_len);
+			/* ZTC: RADIO-1 — abort unfinished driver TX before re-arming RX */
+			if (self->_ops.abort_tx != nullptr) {
+				int abort_ret = self->_ops.abort_tx(self->_dev);
+				if (abort_ret < 0) {
+					LOG_ERR("TX wait: abort failed (%d)", abort_ret);
+				}
+			}
+			atomic_set(&self->_rx_word_pending, 0);
 			self->_board->onAfterTransmit();
 			self->startReceive();
 			atomic_set(&self->_tx_active, 0);
+			self->applyPendingRxWord();
 			if (self->_tx_done_cb) {
 				self->_tx_done_cb(self->_tx_done_cb_user_data);
 			}
@@ -196,9 +258,11 @@ void LoRaRadio::txWaitThreadFn(void *p1, void *p2, void *p3)
 			if (sig_result >= 0) {
 				atomic_set(&self->_tx_complete, 1);
 			}
+			atomic_set(&self->_rx_word_pending, 0);
 			self->_board->onAfterTransmit();
 			self->startReceive();
 			atomic_set(&self->_tx_active, 0);
+			self->applyPendingRxWord();
 			if (sig_result < 0) {
 				LOG_ERR("TX failed: driver reported %d — packet lost",
 					sig_result);
@@ -213,9 +277,11 @@ void LoRaRadio::txWaitThreadFn(void *p1, void *p2, void *p3)
 			LOG_ERR("TX wait: k_poll returned %d, state=%d — recovering",
 				ret, events[0].state);
 			k_poll_signal_reset(&self->_tx_signal);
+			atomic_set(&self->_rx_word_pending, 0);
 			self->_board->onAfterTransmit();
 			self->startReceive();
 			atomic_set(&self->_tx_active, 0);
+			self->applyPendingRxWord();
 
 			if (self->_tx_done_cb) {
 				self->_tx_done_cb(self->_tx_done_cb_user_data);
@@ -298,8 +364,7 @@ void LoRaRadio::rxCallbackStatic(const struct device *dev, uint8_t *data,
 		: (int8_t)CLAMP((int)snr * 4, INT8_MIN, INT8_MAX);
 
 	atomic_set(&self->_rx_head, next_head);
-	self->_last_rssi = (float)rssi;
-	self->_last_snr = (float)pkt->snr_x4 / 4.0f;
+	/* ZTC: RADIO-8 — _last_rssi/_last_snr are written solely by recvRaw() */
 	atomic_inc(&self->_packets_recv);
 
 	/* Activity LED: after the error return, so it blinks on valid packets only. */
@@ -613,82 +678,61 @@ void LoRaRadio::clearRadioOverride()
 void LoRaRadio::startReceive()
 {
 	configureRx();
+	applySyncWords();  /* ZTC: install RX sync word before entering RX */
 
 	int ret;
 
 	if (_rx_duty_cycle_enabled) {
-		/* Duty-cycle window sizing (SX1261/2 DS §13.1.7, AN1200.36; LLD 03 §13):
-		 *   catch:    sleep + wake <= (P - 2D - 1) * Tsym
-		 *   complete: 2R + S >= (P + 14) * Tsym
-		 *   floor:    R >= (D + 1) * Tsym
-		 * No viable sleep budget -> continuous RX. */
+		/* ZTC: shared duty-cycle window math; MT listens for 16-symbol preambles */
 		struct lora_modem_config cfg;
 		buildModemConfig(cfg, false);
 
 		const uint8_t sf = (uint8_t)cfg.datarate;
 		const uint32_t bw_hz = bandwidth_to_hz(cfg.bandwidth);
-		const uint16_t P = cfg.preamble_len;
+		const uint16_t P = atomic_get(&_mt_listen) && cfg.preamble_len > kMeshtasticPreambleLen
+					   ? kMeshtasticPreambleLen : cfg.preamble_len;
 		const uint16_t D = rxDutyDetectSymbols(sf);
+		const uint32_t trans_us = hwWakeupTimeUs();
+		const struct zc_lora_rx_duty w =
+			zc_lora_rx_duty_window(sf, bw_hz, P, D,
+					       CONFIG_ZEPHCORE_LORA_DC_MARGIN_PCT, trans_us);
 
-		if (bw_hz > 0 && P > 2 * D + 1) {
-			const uint32_t sym_us = (uint32_t)
-				(((uint64_t)(1U << sf) * 1000000ULL) / bw_hz);
-			const uint32_t trans_us = hwWakeupTimeUs();
+		if (w.reason == ZC_LORA_RX_DUTY_OK) {
+			const uint32_t rx_us = w.rx_us;
+			const uint32_t sleep_us = w.sleep_us;
 
-			/* Derate the budget by DC_MARGIN_PCT: the RC sleep timer
-			 * drifts and the wake time "may vary"; an overshoot drops
-			 * phase-edge packets. */
-			const uint32_t deaf_budget_us =
-				(uint32_t)(P - 2 * D - 1) * sym_us;
-			const uint32_t deaf_us = deaf_budget_us -
-				(uint32_t)(((uint64_t)deaf_budget_us *
-					    CONFIG_ZEPHCORE_LORA_DC_MARGIN_PCT) /
-					   100U);
-
-			if (deaf_us > trans_us + 2000) {
-				const uint32_t sleep_us = deaf_us - trans_us;
-				const uint32_t complete_us =
-					(uint32_t)(P + 14) * sym_us;
-				uint32_t rx_us = (uint32_t)(D + 1) * sym_us;
-
-				if (complete_us > sleep_us &&
-				    rx_us < (complete_us - sleep_us + 1) / 2) {
-					rx_us = (complete_us - sleep_us + 1) / 2;
-				}
-
-				if (rx_us != _dc_last_rx_us ||
-				    sleep_us != _dc_last_sleep_us) {
-					_dc_last_rx_us = rx_us;
-					_dc_last_sleep_us = sleep_us;
-					LOG_INF("rxduty: rx=%ums sleep=%ums trans=%ums (P=%u D=%u, off=%u%%)",
-						rx_us / 1000, sleep_us / 1000,
-						trans_us / 1000, P, D,
-						(uint32_t)(((uint64_t)sleep_us * 100) /
-							   (rx_us + sleep_us + trans_us)));
-				}
-
-				ret = lora_recv_duty_cycle_async(_dev,
-							   K_USEC(rx_us),
-							   K_USEC(sleep_us),
-							   rxCallbackStatic, this);
-				if (ret == 0) {
-					_rx_entry_cyc = k_cycle_get_32();
-					atomic_set(&_in_recv_mode, 1);
-					return;
-				}
-				if (ret == -EBUSY) {
-					/* A live TX owns the chip (CAD-busy leaves it in
-					 * RX, which the driver's fast path re-arms). */
-					LOG_DBG("rxduty: busy (TX in progress) — continuous RX");
-				} else if (ret != -ENOSYS) {
-					LOG_ERR("lora_recv_duty_cycle_async failed: %d", ret);
-				}
-				/* Fall through to continuous RX */
-			} else if (_dc_last_rx_us != UINT32_MAX) {
-				_dc_last_rx_us = UINT32_MAX;
-				LOG_INF("rxduty: wake transition %uus exceeds deaf budget %uus — continuous RX",
-					trans_us, deaf_us);
+			if (rx_us != _dc_last_rx_us ||
+			    sleep_us != _dc_last_sleep_us) {
+				_dc_last_rx_us = rx_us;
+				_dc_last_sleep_us = sleep_us;
+				LOG_INF("rxduty: rx=%ums sleep=%ums trans=%ums (P=%u D=%u, off=%u%%)",
+					rx_us / 1000, sleep_us / 1000,
+					trans_us / 1000, P, D,
+					(uint32_t)(((uint64_t)sleep_us * 100) /
+						   (rx_us + sleep_us + trans_us)));
 			}
+
+			ret = lora_recv_duty_cycle_async(_dev,
+						   K_USEC(rx_us),
+						   K_USEC(sleep_us),
+						   rxCallbackStatic, this);
+			if (ret == 0) {
+				_rx_entry_cyc = k_cycle_get_32();
+				atomic_set(&_in_recv_mode, 1);
+				return;
+			}
+			if (ret == -EBUSY) {
+				/* A live TX owns the chip (CAD-busy leaves it in
+				 * RX, which the driver's fast path re-arms). */
+				LOG_DBG("rxduty: busy (TX in progress) — continuous RX");
+			} else if (ret != -ENOSYS) {
+				LOG_ERR("lora_recv_duty_cycle_async failed: %d", ret);
+			}
+			/* Fall through to continuous RX */
+		} else if (w.reason == ZC_LORA_RX_DUTY_WAKE_TOO_LONG && _dc_last_rx_us != UINT32_MAX) {
+			_dc_last_rx_us = UINT32_MAX;
+			LOG_INF("rxduty: wake transition %uus exceeds deaf budget %uus — continuous RX",
+				w.trans_us, w.deaf_us);
 		} else if (_dc_last_rx_us != UINT32_MAX) {
 			_dc_last_rx_us = UINT32_MAX;
 			LOG_INF("rxduty: preamble %u too short for guaranteed catch (need >%u syms) — continuous RX",
@@ -806,7 +850,9 @@ bool LoRaRadio::startSendRawNoLbt(const uint8_t *bytes, int len)
 bool LoRaRadio::sendRaw(const uint8_t *bytes, int len, bool lbt)
 {
 	if (len > (int)sizeof(_tx_buf)) {
+		_lbt_gate++;
 		_last_tx = LAST_TOO_LONG;
+		_tx_refusal = -EINVAL;  /* ZTC: RADIO-4 */
 		return false;
 	}
 
@@ -814,6 +860,7 @@ bool LoRaRadio::sendRaw(const uint8_t *bytes, int len, bool lbt)
 	if (!isRadioReady()) {
 		_lbt_gate++;
 		_last_tx = LAST_GATE_READY;
+		_tx_refusal = -EAGAIN;  /* ZTC: RADIO-4 */
 		return false;
 	}
 
@@ -821,6 +868,7 @@ bool LoRaRadio::sendRaw(const uint8_t *bytes, int len, bool lbt)
 	if (isReceiving()) {
 		_lbt_gate++;
 		_last_tx = LAST_GATE_RX;
+		_tx_refusal = -EBUSY;  /* ZTC: RADIO-4 */
 		return false;
 	}
 
@@ -831,6 +879,7 @@ bool LoRaRadio::sendRaw(const uint8_t *bytes, int len, bool lbt)
 		LOG_DBG("startSendRaw: previous transmit still winding down");
 		_lbt_gate++;
 		_last_tx = LAST_GATE_TX;
+		_tx_refusal = -EAGAIN;  /* ZTC: RADIO-4 */
 		return false;
 	}
 	/* An uncollected completion belongs to the previous packet. */
@@ -849,6 +898,8 @@ bool LoRaRadio::sendRaw(const uint8_t *bytes, int len, bool lbt)
 	_lbt_off = !lbt;
 	configureTx();
 	_lbt_off = false;
+	applySyncWords();   /* ZTC: dual-protocol RX/TX sync words */
+	applyTxPreamble();  /* ZTC: 16-symbol MT TX preamble when foreign */
 
 	memcpy(_tx_buf, bytes, len);
 	/* Published before the _tx_start_sem handoff below so txWaitBudgetMs()
@@ -858,6 +909,7 @@ bool LoRaRadio::sendRaw(const uint8_t *bytes, int len, bool lbt)
 
 	int ret = hwSendAsync(_tx_buf, (uint32_t)len, &_tx_signal);
 	if (ret < 0) {
+		_tx_refusal = ret;  /* ZTC: RADIO-4 */
 		if (ret == -EBUSY) {
 			/* LBT refused (channel busy): the designed outcome, the
 			 * dispatcher re-queues. Not an error. Arm the busy-then-RX
@@ -984,7 +1036,8 @@ bool LoRaRadio::isRadioReady()
 
 /* ── Airtime + scoring ────────────────────────────────────────────────── */
 
-uint32_t LoRaRadio::getEstAirtimeFor(int len_bytes)
+/* ZTC: shared airtime helper for MeshCore and 16-symbol Meshtastic frames */
+uint32_t LoRaRadio::estAirtime(int len_bytes, bool foreign)
 {
 	/* The params the radio is actually running (a tempradio override
 	 * included), resolved through the same BW enum as buildModemConfig(). */
@@ -1007,7 +1060,8 @@ uint32_t LoRaRadio::getEstAirtimeFor(int len_bytes)
 	 * Treating SF5 as SF6 charged 397 ms for a 126-byte SF5/BW62.5 CR4/8
 	 * packet whose Semtech airtime is 237 ms (confirmed by TX timing). */
 	float fine_sync = (!_ops.loramac_node && sf <= 6) ? 1.0f : 0.0f;
-	float t_preamble = (preambleLengthForSF(sf) + 4.25f + 2.0f * fine_sync) * t_sym;
+	uint16_t pre = foreign ? kMeshtasticPreambleLen : preambleLengthForSF(sf);
+	float t_preamble = (pre + 4.25f + 2.0f * fine_sync) * t_sym;
 
 	/* LDRO threshold must track the SX126x driver's should_enable_ldro()
 	 * exactly (symbol time > 16.38 ms) so this estimate's DE matches the
@@ -1021,6 +1075,16 @@ uint32_t LoRaRadio::getEstAirtimeFor(int len_bytes)
 
 	float t_payload = n_payload * t_sym;
 	return (uint32_t)((t_preamble + t_payload) * 1000.0f);
+}
+
+uint32_t LoRaRadio::getEstAirtimeFor(int len_bytes)
+{
+	return estAirtime(len_bytes, false);
+}
+
+uint32_t LoRaRadio::getEstForeignAirtimeFor(int len_bytes)
+{
+	return estAirtime(len_bytes, true);
 }
 
 float LoRaRadio::packetScore(float snr, int packet_len)
@@ -1397,9 +1461,11 @@ void LoRaRadio::imageCalMaintenance(uint32_t now)
 	_image_cal_confirming = false;
 	LOG_INF("imagecal: chip temp moved %d C (%d -> %d) — recalibrating",
 		delta, (int)_image_cal_last_temp_c, (int)temp_c);
-	hwRecalibrate();
-	startReceive();
-	_image_cal_last_temp_c = temp_c;
+	/* ZTC: RADIO-6 — advance temperature stamp only when calibration actually ran */
+	if (hwRecalibrate()) {
+		startReceive();
+		_image_cal_last_temp_c = temp_c;
+	}
 }
 
 void LoRaRadio::recoverRxState()

@@ -128,6 +128,11 @@ struct lr11xx_data {
 	/* SNR of the last received packet in quarter dB, as the chip reports it.
 	 * Written before the RX callback. */
 	int8_t last_snr_x4;
+
+	/* ZTC: per-direction sync words and TX preamble (0 = from modem_cfg) */
+	uint8_t rx_sync_word;
+	uint8_t tx_sync_word;
+	uint16_t tx_preamble_len;
 };
 
 BUILD_ASSERT(LORA_RADIO_ZC_LAYOUT_OK(struct lr11xx_data, common, zc));
@@ -290,6 +295,12 @@ static uint8_t lr11xx_ldro(const struct lora_modem_config *mc)
 	return zc_lora_ldro((uint8_t)mc->datarate, bw_hz);
 }
 
+/* ZTC: per-frame TX preamble length (0 = configured preamble) */
+static uint16_t lr11xx_tx_preamble(const struct lr11xx_data *data)
+{
+	return data->tx_preamble_len ? data->tx_preamble_len : data->modem_cfg.preamble_len;
+}
+
 static void lr11xx_apply_modem_config(struct lr11xx_data *data,
 				      const struct lr11xx_config *cfg,
 				      bool tx_mode)
@@ -308,7 +319,7 @@ static void lr11xx_apply_modem_config(struct lr11xx_data *data,
 	lr11xx_radio_set_lora_mod_params(ctx, &mod);
 
 	lr11xx_radio_pkt_params_lora_t pkt = {
-		.preamble_len_in_symb = mc->preamble_len,
+		.preamble_len_in_symb = tx_mode ? lr11xx_tx_preamble(data) : mc->preamble_len,
 		.header_type = LR11XX_RADIO_LORA_PKT_EXPLICIT,
 		.pld_len_in_bytes = 255,
 		.crc = mc->packet_crc_disable ? LR11XX_RADIO_LORA_CRC_OFF
@@ -318,7 +329,10 @@ static void lr11xx_apply_modem_config(struct lr11xx_data *data,
 	};
 	lr11xx_radio_set_lora_pkt_params(ctx, &pkt);
 
-	lr11xx_radio_set_lora_sync_word(ctx, mc->public_network ? 0x34 : 0x12);
+	/* ZTC: per-direction sync word (0 = from modem_cfg) */
+	uint8_t sync = tx_mode ? data->tx_sync_word : data->rx_sync_word;
+
+	lr11xx_radio_set_lora_sync_word(ctx, sync ? sync : (mc->public_network ? 0x34 : 0x12));
 
 	if (tx_mode) {
 		/* PA config BEFORE TX params — the power byte in SetTxParams
@@ -520,7 +534,7 @@ static int lr11xx_tx_start(const struct device *dev, const uint8_t *buf, uint32_
 
 	/* Set TX packet length */
 	lr11xx_radio_pkt_params_lora_t pkt = {
-		.preamble_len_in_symb = data->modem_cfg.preamble_len,
+		.preamble_len_in_symb = lr11xx_tx_preamble(data),
 		.header_type = LR11XX_RADIO_LORA_PKT_EXPLICIT,
 		.pld_len_in_bytes = (uint8_t)data_len,
 		.crc = data->modem_cfg.packet_crc_disable
@@ -752,7 +766,7 @@ static uint32_t lr11xx_airtime(const struct device *dev, uint32_t data_len)
 		.ldro = lr11xx_ldro(mc),
 	};
 	lr11xx_radio_pkt_params_lora_t pkt = {
-		.preamble_len_in_symb = mc->preamble_len,
+		.preamble_len_in_symb = lr11xx_tx_preamble(data),
 		.header_type = LR11XX_RADIO_LORA_PKT_EXPLICIT,
 		.pld_len_in_bytes = (uint8_t)data_len,
 		.crc = mc->packet_crc_disable ? LR11XX_RADIO_LORA_CRC_OFF
@@ -1118,13 +1132,14 @@ static void lr11xx_recalibrate_locked(struct lr11xx_data *data)
 
 /* Redo the frequency-dependent calibrations after temperature drift. Not
  * an AGC reset: that is an SX126x remedy, and on this part it cost packets.
- * Ends the reception; the caller re-enters it with startReceive(). */
-void lr11xx_recalibrate(const struct device *dev)
+ * Ends the reception; the caller re-enters it with startReceive().
+ * ZTC: RADIO-6 — returns whether calibration actually ran. */
+bool lr11xx_recalibrate(const struct device *dev)
 {
 	struct lr11xx_data *data = dev->data;
 
 	if (!data->common.configured) {
-		return;
+		return false;
 	}
 
 	/* Bounded, for the same reason sx126x_reset_agc() bounds its own: a long
@@ -1132,12 +1147,12 @@ void lr11xx_recalibrate(const struct device *dev)
 	 * the dispatcher thread for all of it. */
 	if (k_mutex_lock(&data->common.lock, K_MSEC(50)) != 0) {
 		LOG_DBG("recalibrate: lock busy, deferring");
-		return;
+		return false;
 	}
 	if (lr11xx_dc_rx_in_flight(dev)) {
 		LOG_DBG("recalibrate: reception in flight, deferring");
 		k_mutex_unlock(&data->common.lock);
-		return;
+		return false;
 	}
 
 	lora_radio_zc_recv_async(dev, NULL, NULL);
@@ -1145,13 +1160,39 @@ void lr11xx_recalibrate(const struct device *dev)
 	if (lora_radio_op_begin(dev, LORA_RADIO_OP_CONFIG) < 0) {
 		LOG_DBG("recalibrate: radio busy, deferring");
 		k_mutex_unlock(&data->common.lock);
-		return;
+		return false;
 	}
 
 	lr11xx_recalibrate_locked(data);
 
 	lora_radio_op_end(dev, 0);
 	k_mutex_unlock(&data->common.lock);
+	return true;
+}
+
+/* ZTC: dual-protocol RX/TX sync words, per-frame TX preamble, TX abort */
+void lr11xx_set_sync_words(const struct device *dev, uint8_t rx, uint8_t tx)
+{
+	struct lr11xx_data *data = dev->data;
+
+	k_mutex_lock(&data->common.lock, K_FOREVER);
+	data->rx_sync_word = rx;
+	data->tx_sync_word = tx;
+	k_mutex_unlock(&data->common.lock);
+}
+
+void lr11xx_set_tx_preamble_len(const struct device *dev, uint16_t len)
+{
+	struct lr11xx_data *data = dev->data;
+
+	k_mutex_lock(&data->common.lock, K_FOREVER);
+	data->tx_preamble_len = len;
+	k_mutex_unlock(&data->common.lock);
+}
+
+int lr11xx_abort_tx(const struct device *dev)
+{
+	return lora_radio_zc_abort_tx(dev);
 }
 
 uint8_t lr11xx_cad_peak_min(void)

@@ -35,6 +35,9 @@ const char *zephcore_shutdown_reason_str(uint8_t reason);
  * released last, then System OFF. Does not return. */
 FUNC_NORETURN void zephcore_power_off(void);
 
+/* ZTC: ADR 0017 — low-battery power-off keeping LPCOMP wake enabled */
+FUNC_NORETURN void zephcore_power_off_low_battery(void);
+
 /* The UI's part (heartbeat LED, display), run first. Weak no-op here; the UI
  * builds provide it. */
 void ui_before_power_off(void);

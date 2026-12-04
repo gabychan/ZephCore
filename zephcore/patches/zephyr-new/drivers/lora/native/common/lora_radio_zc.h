@@ -168,5 +168,7 @@ uint32_t lora_radio_zc_dc_restarts(const struct device *dev);
 void lora_radio_zc_reset_dc_restarts(const struct device *dev);
 void lora_radio_zc_lbt_rx_evidence(const struct device *dev, uint8_t *pre_flags,
 				   uint32_t *foreign_ms, uint32_t *foreign_count);
+/* ZTC: RADIO-1 — abort a TX the driver still owns so later ops do not stall at -EBUSY */
+int lora_radio_zc_abort_tx(const struct device *dev);
 
 #endif /* ZEPHYR_DRIVERS_LORA_NATIVE_COMMON_LORA_RADIO_ZC_H_ */

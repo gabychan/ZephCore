@@ -132,6 +132,11 @@ struct lr20xx_data {
 	/* SNR of the last received packet in quarter dB, as the chip reports it.
 	 * Written before the RX callback. */
 	int8_t last_snr_x4;
+
+	/* ZTC: per-direction sync words and TX preamble (0 = from modem_cfg) */
+	uint8_t rx_sync_word;
+	uint8_t tx_sync_word;
+	uint16_t tx_preamble_len;
 };
 
 BUILD_ASSERT(LORA_RADIO_ZC_LAYOUT_OK(struct lr20xx_data, common, zc));
@@ -836,8 +841,9 @@ static void lr20xx_apply_side_detectors(struct lr20xx_data *data, bool enable)
 				? LR20XX_RADIO_LORA_IQ_INVERTED
 				: LR20XX_RADIO_LORA_IQ_STANDARD;
 		/* One mesh, one sync word: side detectors carry the same
-		 * public/private word as the main detector. */
-		syncwords[i] = data->modem_cfg.public_network ? 0x34 : 0x12;
+		 * public/private word as the main detector (ZTC: or rx_sync_word). */
+		syncwords[i] = data->rx_sync_word ? data->rx_sync_word
+			     : (data->modem_cfg.public_network ? 0x34 : 0x12);
 	}
 
 	lr20xx_radio_lora_configure_side_detectors(ctx, det, n);
@@ -850,6 +856,12 @@ static void lr20xx_apply_side_detectors(struct lr20xx_data *data, bool enable)
 		data->side_det_sf[0],
 		n > 1 ? data->side_det_sf[1] : 0,
 		n > 2 ? data->side_det_sf[2] : 0);
+}
+
+/* ZTC: per-frame TX preamble length (0 = configured preamble) */
+static uint16_t lr20xx_tx_preamble(const struct lr20xx_data *data)
+{
+	return data->tx_preamble_len ? data->tx_preamble_len : data->modem_cfg.preamble_len;
 }
 
 static void lr20xx_apply_modem_config(struct lr20xx_data *data,
@@ -909,7 +921,7 @@ static void lr20xx_apply_modem_config(struct lr20xx_data *data,
 	/* DCDC workaround removed — LDO mode, RadioLib doesn't do it */
 
 	lr20xx_radio_lora_pkt_params_t pkt = {
-		.preamble_len_in_symb = mc->preamble_len,
+		.preamble_len_in_symb = tx_mode ? lr20xx_tx_preamble(data) : mc->preamble_len,
 		.pkt_mode = LR20XX_RADIO_LORA_PKT_EXPLICIT,
 		.pld_len_in_bytes = 255,
 		.crc = mc->packet_crc_disable ? LR20XX_RADIO_LORA_CRC_DISABLED
@@ -923,10 +935,14 @@ static void lr20xx_apply_modem_config(struct lr20xx_data *data,
 		pkt.crc, pkt.iq, rc);
 	CHECK_CMD(ctx, "set_pkt_params");
 
-	rc = lr20xx_radio_lora_set_syncword(ctx,
-				       mc->public_network ? 0x34 : 0x12);
-	LOG_DBG("modem_cfg: set_syncword(0x%02x)=%d",
-		mc->public_network ? 0x34 : 0x12, rc);
+	/* ZTC: per-direction sync word (0 = from modem_cfg) */
+	uint8_t sync = tx_mode ? data->tx_sync_word : data->rx_sync_word;
+
+	if (sync == 0) {
+		sync = mc->public_network ? 0x34 : 0x12;
+	}
+	rc = lr20xx_radio_lora_set_syncword(ctx, sync);
+	LOG_DBG("modem_cfg: set_syncword(0x%02x)=%d", sync, rc);
 	CHECK_CMD(ctx, "set_syncword");
 
 	if (tx_mode) {
@@ -998,10 +1014,10 @@ static uint32_t lr20xx_max_payload_ms(struct lr20xx_data *data);
 
 /* Packet parameters with the given payload length. In explicit-header RX the
  * length is a filter: longer packets end in a header error. */
-static void lr20xx_set_pkt_params(struct lr20xx_data *data, uint8_t pld_len)
+static void lr20xx_set_pkt_params(struct lr20xx_data *data, uint8_t pld_len, bool tx)
 {
 	lr20xx_radio_lora_pkt_params_t pkt = {
-		.preamble_len_in_symb = data->modem_cfg.preamble_len,
+		.preamble_len_in_symb = tx ? lr20xx_tx_preamble(data) : data->modem_cfg.preamble_len,
 		.pkt_mode = LR20XX_RADIO_LORA_PKT_EXPLICIT,
 		.pld_len_in_bytes = pld_len,
 		.crc = data->modem_cfg.packet_crc_disable
@@ -1102,25 +1118,26 @@ static bool lr20xx_dc_rx_in_flight(const struct device *dev)
 
 /* Redo the frequency-dependent calibrations after temperature drift (warm
  * sleep, Calibrate, RX-boost re-apply, CalibFE). Not an AGC reset. Ends the
- * reception; the caller re-enters it with startReceive(). */
-void lr20xx_recalibrate(const struct device *dev)
+ * reception; the caller re-enters it with startReceive().
+ * ZTC: RADIO-6 — returns whether calibration actually ran. */
+bool lr20xx_recalibrate(const struct device *dev)
 {
 	struct lr20xx_data *data = dev->data;
 
 	if (!data->common.configured) {
-		return;
+		return false;
 	}
 
 	/* Bounded: a long packet holds this lock for its full airtime, and
 	 * K_FOREVER would stall the dispatcher thread for all of it. */
 	if (k_mutex_lock(&data->common.lock, K_MSEC(50)) != 0) {
 		LOG_DBG("recalibrate: lock busy, deferring");
-		return;
+		return false;
 	}
 	if (lr20xx_dc_rx_in_flight(dev)) {
 		LOG_DBG("recalibrate: reception in flight, deferring");
 		k_mutex_unlock(&data->common.lock);
-		return;
+		return false;
 	}
 
 	lora_radio_zc_recv_async(dev, NULL, NULL);
@@ -1128,13 +1145,39 @@ void lr20xx_recalibrate(const struct device *dev)
 	if (lora_radio_op_begin(dev, LORA_RADIO_OP_CONFIG) < 0) {
 		LOG_DBG("recalibrate: radio busy, deferring");
 		k_mutex_unlock(&data->common.lock);
-		return;
+		return false;
 	}
 
 	lr20xx_recalibrate_locked(data);
 
 	lora_radio_op_end(dev, 0);
 	k_mutex_unlock(&data->common.lock);
+	return true;
+}
+
+/* ZTC: dual-protocol RX/TX sync words, per-frame TX preamble, TX abort */
+void lr20xx_set_sync_words(const struct device *dev, uint8_t rx, uint8_t tx)
+{
+	struct lr20xx_data *data = dev->data;
+
+	k_mutex_lock(&data->common.lock, K_FOREVER);
+	data->rx_sync_word = rx;
+	data->tx_sync_word = tx;
+	k_mutex_unlock(&data->common.lock);
+}
+
+void lr20xx_set_tx_preamble_len(const struct device *dev, uint16_t len)
+{
+	struct lr20xx_data *data = dev->data;
+
+	k_mutex_lock(&data->common.lock, K_FOREVER);
+	data->tx_preamble_len = len;
+	k_mutex_unlock(&data->common.lock);
+}
+
+int lr20xx_abort_tx(const struct device *dev)
+{
+	return lora_radio_zc_abort_tx(dev);
 }
 
 /* Is the receiver still live?  Conservative: true (leave it alone) whenever it
@@ -1450,7 +1493,7 @@ static void lr20xx_tx_stage(struct lr20xx_data *data, const struct lr20xx_config
 	lr20xx_system_clear_errors(ctx);
 	lr20xx_system_clear_irq_status(ctx, LR20XX_SYSTEM_IRQ_ALL_MASK);
 	lr20xx_apply_modem_config(data, cfg, true);
-	lr20xx_set_pkt_params(data, (uint8_t)data_len);
+	lr20xx_set_pkt_params(data, (uint8_t)data_len, true);
 	lr20xx_radio_fifo_clear_tx(ctx);
 	lr20xx_radio_fifo_write_tx(ctx, buf, (uint16_t)data_len);
 }
@@ -1521,8 +1564,17 @@ static void lr20xx_rx_rearm_prep(const struct device *dev)
 	lr20xx_system_clear_irq_status(&data->hal_ctx, LR20XX_SYSTEM_IRQ_ALL_MASK);
 	lora_radio_zc_rx_reset(dev);
 	lr20xx_apply_side_detectors(data, true);
-	lr20xx_set_pkt_params(data, 255);
+	lr20xx_set_pkt_params(data, 255, false);
 	CHECK_CMD(&data->hal_ctx, "rx set_pkt_params");
+	/* ZTC: CAD_LBT (cad_tx_start) stages tx_sync_word before CAD; if CAD
+	 * returns busy, lora_radio_zc resumes RX via rx_rearm_prep without
+	 * calling rx_prepare, so restore the RX sync word here. */
+	if (data->rx_sync_word != 0 || data->tx_sync_word != 0) {
+		uint8_t sync = data->rx_sync_word ? data->rx_sync_word
+			     : (data->modem_cfg.public_network ? 0x34 : 0x12);
+		lr20xx_radio_lora_set_syncword(&data->hal_ctx, sync);
+		CHECK_CMD(&data->hal_ctx, "rx set_syncword");
+	}
 }
 
 /* Listen for timeout_ms, continuous when 0. Continuous RX never leaves Rx
@@ -1741,7 +1793,7 @@ static uint32_t lr20xx_lora_airtime(const struct device *dev,
 		ceilf((8.0f * data_len - 4.0f * sf + 28.0f + 16.0f) /
 		      (4.0f * (sf - 2.0f * de))) * cr,
 		0.0f);
-	float t_preamble = (mc->preamble_len + 4.25f) * ts;
+	float t_preamble = (lr20xx_tx_preamble(data) + 4.25f) * ts;
 	float t_payload = n_payload * ts;
 
 	return (uint32_t)((t_preamble + t_payload) * 1000.0f);

@@ -50,9 +50,15 @@ public:
 	bool hasRadioOverride() const { return _has_radio_override; }
 	int recvRaw(uint8_t *bytes, int sz) override;
 	uint32_t getEstAirtimeFor(int len_bytes) override;
+	/* ZTC: Meshtastic airtime (16-symbol preamble) and dual-protocol hooks */
+	uint32_t getEstForeignAirtimeFor(int len_bytes) override;
 	float packetScore(float snr, int packet_len) override;
 	bool startSendRaw(const uint8_t *bytes, int len) override;
 	bool startSendRawNoLbt(const uint8_t *bytes, int len) override;
+	int txStartRefusal() const override { return _tx_refusal; }
+	void setNextTxForeign(bool foreign) override { _tx_foreign = foreign; }
+	void setMtListen(bool on) override;
+	bool supportsForeign() const override;
 	bool isSendComplete() override;
 	void onSendFinished() override;
 	bool isInRecvMode() const override;
@@ -111,8 +117,9 @@ public:
 	 * These honor temporary radio overrides for freq/bw/sf/cr and the same TX
 	 * clamps as the actual lora_config() path. */
 	uint32_t getActiveFrequencyHz() const;
-	uint16_t getActiveBandwidthKHzX10() const;
-	uint8_t getActiveSpreadingFactor() const;
+	/* ZTC: override base Radio virtuals */
+	uint16_t getActiveBandwidthKHzX10() const override;
+	uint8_t getActiveSpreadingFactor() const override;
 	uint8_t getActiveCodingRate() const;
 	uint16_t getActivePreambleLength() const;
 	uint8_t getActiveSyncWord() const;
@@ -228,7 +235,8 @@ private:
 	bool hwNeedsAgcReset() const { return _ops.reset_agc != nullptr; }
 	void hwResetAgc() { if (_ops.reset_agc) { _ops.reset_agc(_dev); } }
 	bool hwHasDriftRecal() const { return _ops.recalibrate != nullptr; }
-	void hwRecalibrate() { if (_ops.recalibrate) { _ops.recalibrate(_dev); } }
+	/* ZTC: RADIO-6 — false when deferred so temperature stamp is not advanced */
+	bool hwRecalibrate() { return _ops.recalibrate ? _ops.recalibrate(_dev) : false; }
 
 	/* Deaf time per duty-cycle wake (context restore + PLL + TCXO start), in
 	 * us, counted against the catch budget (DS §13.1.7). 1500 suits XTAL
@@ -262,6 +270,8 @@ private:
 	 * by isSendComplete(), cleared by startSendRaw() (upstream's
 	 * STATE_INT_READY). _tx_active cannot serve: failures clear it too. */
 	atomic_t _tx_complete;
+	/* ZTC: RADIO-4 — errno behind last startSendRaw() refusal */
+	int _tx_refusal;
 	volatile float _last_rssi;   /* word-aligned: atomic on ARM */
 	volatile float _last_snr;    /* word-aligned: atomic on ARM */
 
@@ -397,6 +407,14 @@ private:
 	 * (cleared once an LBT config is accepted). */
 	bool _lbt_off;
 	bool _lbt_off_in_driver;
+	/* ZTC: dual-protocol RX/TX sync words, TX preamble, airtime helper */
+	bool _tx_foreign = false;
+	atomic_t _mt_listen = 0;
+	atomic_t _rx_word_pending = 0;
+	void applyPendingRxWord();
+	void applySyncWords();
+	void applyTxPreamble();
+	uint32_t estAirtime(int len_bytes, bool foreign);
 
 	/* Radio param override — when set, buildModemConfig() uses these
 	 * for freq/bw/sf/cr instead of _prefs.  Everything else (tx_power,

@@ -41,18 +41,32 @@ Every upstream-owned file modified by ZephtaCore must be listed here with its ju
 | `zephcore/CMakeLists.txt` | `include(zephtacore.cmake)` | `zephcore/zephtacore.cmake` |
 | `zephcore/Kconfig` | `rsource "Kconfig.zephtacore"` | `zephcore/Kconfig.zephtacore` |
 | `tests/CMakeLists.txt` | `include(CMakeLists.ztc.cmake)` | `tests/CMakeLists.ztc.cmake` |
+| `zephcore/patches/zephyr/0003-lora-sx126x-native.patch` | Per-direction sync words & TX preamble in `sx126x.{h,c}` | `LoRaRadio.{h,cpp}` |
+| `zephcore/patches/zephyr-new/drivers/lora/native/common/lora_radio_zc.{h,c}` | `lora_radio_zc_abort_tx()` (`RADIO-1`) | Upstream PR candidate |
+| `zephcore/patches/zephyr-new/drivers/lora/native/sx126x/sx126x_zc.c` & `sx126x_ext.h` | `sx126x_abort_tx()`, `sx126x_set_sync_words()`, `sx126x_set_tx_preamble_len()` | `LoRaRadio.{h,cpp}` |
+| `zephcore/patches/zephyr-new/drivers/lora/lr11xx/lr11xx_lora.{h,c}` | Sync words, TX preamble, `lr11xx_abort_tx()`, `bool lr11xx_recalibrate()` (`RADIO-6`) | `LoRaRadio.{h,cpp}` |
+| `zephcore/patches/zephyr-new/drivers/lora/lr20xx/lr20xx_lora.{h,c}` | Sync words (incl. `rx_rearm_prep` after CAD-busy), TX preamble, `lr20xx_abort_tx()`, `bool lr20xx_recalibrate()` (`RADIO-6`) | `LoRaRadio.{h,cpp}` |
+| `zephcore/patches/zephyr-new/include/zephyr/drivers/lora/zc_lora_timing.h` | `zc_lora_rx_duty` / `zc_lora_rx_duty_window()` | `LoRaRadio.cpp`, `ztc_*_tests.cpp` |
+| `zephcore/adapters/radio/LoRaRadioOps.h` & `radio_ops_{sx126x,lr1110,lr2021}.cpp` | `SyncKind`, `bool recalibrate`, `abort_tx`, `set_sync_words`, `set_tx_preamble_len` | `LoRaRadio.{h,cpp}` |
+| `zephcore/adapters/radio/LoRaRadio.{h,cpp}` | Dual-protocol sync/preamble/duty window, `RADIO-1`, `RADIO-4` (`_tx_refusal`), `RADIO-6`, `RADIO-8` | `Dispatcher` |
+| `zephcore/include/mesh/Dispatcher.h` | Minimal `mesh::Radio` virtuals (`getEstForeignAirtimeFor`, `txStartRefusal`, `setNextTxForeign`, `setMtListen`, `supportsForeign`, active SF/BW) | `LoRaRadio` |
+| `zephcore/helpers/oled_power.c` | `DT_HAS_COMPAT_STATUS_OKAY` + `I2C_DT_SPEC_GET` | Upstream PR candidate |
+| `zephcore/adapters/board/zephyr_poweroff.{c,h}` | `zephcore_power_off_low_battery()` & `ZEPHCORE_BATTERY_WAKE` LPCOMP prep | `PowerPolicy.cpp` (ADR 0017) |
 
-*(Updated as radio, dispatcher, CLI, prefs, and role seams are wired in `sync/1.18.3`.)*
+*(Updated as dispatcher, CLI, prefs, and role seams are wired in `sync/1.18.3`.)*
 
 ---
 
 ## 3. Upstream PR Backlog (`liquidraver/ZephCore`)
 
-Generic improvements currently carried in ZephtaCore that do not depend on Meshtastic and should be upstreamed as small, independent PRs to shrink the fork's footprint:
+Generic improvements currently carried in ZephtaCore that do not depend on Meshtastic and should be upstreamed as small, independent PRs to shrink the fork's footprint (note: ADR 0018 `HEADER_ERR` rejection, `RADIO-5` LR20xx TCXO fallback, `RADIO-10`, and Zephyr `add26c03` `MMU_PAGE_SIZE=0x10000` are already resolved in `1.18.3-zephcore`):
 
-1. **`oled_power.c` devicetree identification (`9d433583` / `ce1d9275`):** Use `DT_HAS_COMPAT_STATUS_OKAY` + `I2C_DT_SPEC_GET` instead of hardcoded `0x3D` on `i2c0` (also fixes `DT_HAS_*_ENABLED` bug).
+1. **`oled_power.c` devicetree identification (`9d433583` / `ce1d9275`):** Use `DT_HAS_COMPAT_STATUS_OKAY` + `I2C_DT_SPEC_GET` instead of hardcoded `0x3D` on `i2c0`.
 2. **Bounds & pool hygiene fixes (`429894aa`):** Check any remaining gaps in `RegionMap::putRegion` (overflow check regardless of `id == 0`), `Mesh::routeRecvPacket` 6-bit hop cap (`n < 63`), `BaseChatMesh::importContact` pending loopback overwrite guard, and `StaticPoolPacketManager::allocNew` header/transport clearing.
-3. **`LoRaRadio` deferral & single-writer metrics (`37c81a2f`):** `bool recalibrate()` returning whether calibration actually ran (so deferred recalibrations do not advance the temperature stamp), `-EBUSY` vs driver-error classification, and single-writer `_last_rssi`/`_last_snr` in `recvRaw()`.
+3. **`lora_radio_zc_abort_tx()` + `LoRaRadio` deferral/refusal/RSSI fixes (`RADIO-1`, `RADIO-4`, `RADIO-6`, `RADIO-8`):**
+   - `lora_radio_zc_abort_tx()` (`RADIO-1`) to clear `LORA_RADIO_OP_TX` if `TX_DONE` is lost across all 3 native radios.
+   - `txStartRefusal()` (`RADIO-4`) so driver errors do not increment LBT starvation / relax adaptive CAD.
+   - `bool recalibrate()` (`RADIO-6`) returning whether calibration actually ran so deferred recalibrations do not advance the temperature stamp.
+   - Remove duplicate `_last_rssi`/`_last_snr` write in `LoRaRadio::rxCallbackStatic()` (`RADIO-8`: single writer in `recvRaw()`).
 4. **`CommonCLI` `savePrefs()` error propagation (`a40d9d61`):** `bool savePrefs()` + `replyIfUnsaved()` so failed flash writes do not report `OK`.
-5. **ESP32 `CONFIG_ESPTOOLPY_FLASHSIZE_*` / `MMU_PAGE_SIZE` verification (`ce1d9275`):** Report finding if Zephyr `add26c03` Kconfig still derives `MMU_PAGE_SIZE` from `ESPTOOLPY_FLASHSIZE_*` on C6/C2/H2.
-6. **Future generic feature candidates:** Byte-sized companion offline queue (ADR 0030), 510 contacts + PSRAM secret cache, pinned RX duty-cycle window unit tests (`1093b50e`), low-battery LPCOMP auto-shutdown/wake (ADR 0017).
+5. **Future generic feature candidates:** Byte-sized companion offline queue (ADR 0030), 510 contacts + PSRAM secret cache, pinned RX duty-cycle window unit tests (`1093b50e`), low-battery LPCOMP auto-shutdown/wake (ADR 0017).

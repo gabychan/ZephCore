@@ -26,7 +26,10 @@
 #include <ZephyrFsUtil.h>
 
 #include <zephyr/kernel.h>
+#include <zephyr/drivers/comparator.h>  /* ZTC: battery wake */
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/init.h>  /* ZTC: SYS_INIT */
+#include <zephyr/pm/device.h>  /* ZTC: suspend LPCOMP outside low-battery poweroff */
 #include <zephyr/drivers/regulator.h>
 #include <zephyr/sys/poweroff.h>
 #include <zephyr/sys/reboot.h>
@@ -118,9 +121,44 @@ static void power_regulators_off(void)
 #endif
 }
 
-void zephcore_power_off(void)
+/* ZTC: Battery wake (LPCOMP rising edge on System OFF, ADR 0017) */
+#if defined(CONFIG_ZEPHCORE_BATTERY_WAKE) && IS_ENABLED(CONFIG_ZEPHCORE_BATTERY_WAKE)
+static const struct device *const battery_wake =
+	DEVICE_DT_GET(DT_COMPAT_GET_ANY_STATUS_OKAY(nordic_nrf_lpcomp));
+
+static int battery_wake_init(void)
+{
+	if (!device_is_ready(battery_wake) ||
+	    comparator_set_trigger(battery_wake, COMPARATOR_TRIGGER_RISING_EDGE) != 0) {
+		LOG_ERR("Battery wake not available");
+	}
+	return 0;
+}
+SYS_INIT(battery_wake_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
+#endif
+
+static void battery_wake_prepare(bool keep)
+{
+#if defined(CONFIG_ZEPHCORE_BATTERY_WAKE) && IS_ENABLED(CONFIG_ZEPHCORE_BATTERY_WAKE)
+	if (!keep) {
+		if (pm_device_action_run(battery_wake, PM_DEVICE_ACTION_SUSPEND) != 0) {
+			LOG_WRN("Battery wake not suspended: it can wake this power-off");
+		}
+		return;
+	}
+	if (comparator_get_output(battery_wake) == 1) {
+		LOG_ERR("Battery wake cannot fire: input already above its reference");
+	}
+#else
+	ARG_UNUSED(keep);
+#endif
+}
+
+static FUNC_NORETURN void power_off(bool battery_wake_on)
 {
 	LOG_INF("Powering off");
+
+	battery_wake_prepare(battery_wake_on);
 
 	/* 0. Deferred flash writes, while every rail is still up. */
 	zephcore_persist_before_off();
@@ -204,4 +242,15 @@ void zephcore_power_off(void)
 	sys_reboot(SYS_REBOOT_COLD);
 #endif
 	CODE_UNREACHABLE;
+}
+
+/* ZTC: ADR 0017 */
+void zephcore_power_off(void)
+{
+	power_off(false);
+}
+
+void zephcore_power_off_low_battery(void)
+{
+	power_off(true);
 }

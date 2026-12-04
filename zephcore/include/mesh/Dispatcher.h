@@ -5,6 +5,7 @@
 #include <mesh/Packet.h>
 #include <mesh/Utils.h>
 #include <mesh/Maintenance.h>  // ZEPHCORE: deadline-driven maintenance
+#include <errno.h>  // ZTC: txStartRefusal() returns negated errno
 #include <string.h>
 
 namespace mesh {
@@ -36,6 +37,10 @@ public:
    * \returns  estimated transmit air-time needed for packet of 'len_bytes', in milliseconds.
   */
   virtual uint32_t getEstAirtimeFor(int len_bytes) = 0;
+  // ZTC: Meshtastic airtime (16-symbol preamble) and active radio params
+  virtual uint32_t getEstForeignAirtimeFor(int len_bytes) { return getEstAirtimeFor(len_bytes); }
+  virtual uint8_t getActiveSpreadingFactor() const { return 0; }
+  virtual uint16_t getActiveBandwidthKHzX10() const { return 0; }
 
   virtual float packetScore(float snr, int packet_len) = 0;
 
@@ -50,6 +55,12 @@ public:
   // ZEPHCORE: as startSendRaw(), without the driver's LBT CAD (cad.ceiling,
   // LLD 02 §27). The radio's own receive gates still apply.
   virtual bool startSendRawNoLbt(const uint8_t* bytes, int len) { return startSendRaw(bytes, len); }
+
+  // ZTC: negated errno behind the last startSendRaw() refusal (-EBUSY on LBT busy)
+  virtual int txStartRefusal() const { return -EBUSY; }
+  virtual void setNextTxForeign(bool foreign) { (void)foreign; }
+  virtual void setMtListen(bool on) { (void)on; }
+  virtual bool supportsForeign() const { return false; }
 
   /**
    * \returns true if the previous 'startSendRaw()' completed successfully.

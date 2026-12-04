@@ -63,6 +63,11 @@ int8_t sx126x_get_last_snr_x4(const struct device *dev);
  */
 void sx126x_set_rx_boost(const struct device *dev, bool enable);
 
+/* ZTC: dual-protocol sync words (0x0740/0x0741), per-frame TX preamble, TX abort */
+void sx126x_set_sync_words(const struct device *dev, uint16_t rx_reg, uint16_t tx_reg);
+void sx126x_set_tx_preamble_len(const struct device *dev, uint16_t len);
+int sx126x_abort_tx(const struct device *dev);
+
 /**
  * @brief Select an external FEM's LNA or its bypass path for RX
  *

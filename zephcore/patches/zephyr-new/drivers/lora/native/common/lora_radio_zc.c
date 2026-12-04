@@ -689,6 +689,27 @@ unlock:
 	return ret;
 }
 
+/* ZTC: RADIO-1 — abort an unfinished TX when the adapter's wait budget expires */
+int lora_radio_zc_abort_tx(const struct device *dev)
+{
+	struct lora_radio_data *common = dev->data;
+	struct lora_radio_zc *zc = LORA_RADIO_ZC(dev);
+	int ret = 0;
+
+	k_mutex_lock(&common->lock, K_FOREVER);
+
+	if (common->op == LORA_RADIO_OP_TX) {
+		common->tx_async_signal = NULL;
+		zc->rx_resume = LORA_RADIO_OP_NONE;
+		zc_reset_rx_busy(zc);
+		lora_radio_op_abort(dev, -ETIMEDOUT);
+		LOG_WRN("TX aborted by host");
+	}
+
+	k_mutex_unlock(&common->lock);
+	return ret;
+}
+
 /* -- Receive -- */
 
 /* Stop any reception and forget its callback. Lock held. */
