@@ -25,16 +25,17 @@ const REPEATER = {
   "get cad.auto": "> on",
   "get cad.offset": "> -3",
   "get cad.busycap": "> 0 (off)",
+  "get cad.ceiling": "> 15",
   "get probe.interval": "> 15",
   "get extra.sf": "9,10",
   "get rxduty": "> 0",
-  "get backoff.multiplier": "> 0.20",
   "get gps duty": "> always on (0)",
   "get gps standby": "> 300",
+  "gps firstfix": "> 0 (no limit)",
   "powersaving": "off",
   "get lat": "> 41.390000",
   "get lon": "> 2.170000",
-  "gps": "off",
+  "gps": "> off, periodic (900s)",
   "gps advert": "> prefs",
   "get repeat": "> on",
   "get advert.interval": "> 0",
@@ -42,6 +43,7 @@ const REPEATER = {
   "get flood.max": "> 64",
   "get flood.max.unscoped": "> 64",
   "get flood.max.advert": "> 8",
+  "get twin.guard": "> on, 0 refused",
   "get loop.detect": "> off",
   "get path.hash.mode": "> 1",
   "get allow.read.only": "unknown config: allow.read.only",
@@ -138,21 +140,30 @@ test("an older firmware: the password is asked for and the regions are left out"
 test("settings the board does not have are left out", async () => {
   const { backup } = await collect({
     "gps": "Can't find GPS",
+    "gps firstfix": "Error, gps provider not found",
+    "get twin.guard": "unknown config: twin.guard",
     "zc.autoshutdown": "Error: not available on this board",
     "get meshtimesync": "not available"
   });
-  for (const key of ["gps", "z.autoshutdown", "meshtimesync"]) assert.equal(key in backup.settings, false, key);
-  const bare = await collect({ "get extra.sf": "No extra SF configured", "get gps duty": "> 900" });
+  for (const key of ["gps", "gps.firstfix", "twin.guard", "z.autoshutdown", "meshtimesync"]) {
+    assert.equal(key in backup.settings, false, key);
+  }
+  const bare = await collect({
+    "get extra.sf": "No extra SF configured",
+    "get gps duty": "> 900",
+    "gps firstfix": "> 300"
+  });
   assert.equal("extra.sf" in bare.backup.settings, false);
   assert.equal(bare.backup.settings["gps.duty"], "900");
+  assert.equal(bare.backup.settings["gps.firstfix"], "300");
 });
 
 test("radio, power and GPS settings are saved and set again with the words each command takes", async () => {
   const cmds = await commands();
   for (const cmd of [
     "set radio.fem.rxgain off", "set af 1.00", "set int.thresh 14", "set multi.acks 1", "set cad.auto on",
-    "set cad.offset -3", "set cad.busycap 0", "set probe.interval 15", "set extra.sf 9 10", "set rxduty 0",
-    "set backoff.multiplier 0.20", "set gps duty 0", "set gps standby 300"
+    "set cad.offset -3", "set cad.busycap 0", "set cad.ceiling 15", "set probe.interval 15", "set extra.sf 9 10",
+    "set rxduty 0", "set twin.guard on", "set gps duty 0", "set gps standby 300", "gps firstfix 0"
   ]) assert.ok(cmds.includes(cmd), cmd);
   assert.ok(cmds.indexOf("set radio 869.618,62.5,7,6") < cmds.indexOf("set cad.offset -3"));
 });
@@ -281,4 +292,20 @@ test("the same version 1 backup restores to the connected firmware syntax", asyn
   assert.ok(legacy.some((s) => s.cmd === "set z.mt.nodeinfo 3"));
   assert.ok(modern.some((s) => s.cmd === "mc.room.password room" && s.shown === "mc.room.password ••••"));
   assert.ok(legacy.some((s) => s.cmd === "set z.room.password room" && s.shown === "set z.room.password ••••"));
+});
+
+test("1.18.2 and 1.18.3 gps replies are parsed and removed backoff.multiplier backups restore cleanly", async () => {
+  const oldOff = await collect({ gps: "off" });
+  assert.equal(oldOff.backup.settings.gps, "off");
+  const newOn = await collect({ gps: "> on, active, 7 sats 2m ago, continuous" });
+  assert.equal(newOn.backup.settings.gps, "on");
+
+  const { backup } = await collect();
+  const legacyBackupJson = JSON.stringify({
+    ...backup,
+    settings: { ...backup.settings, "backoff.multiplier": "0.20" }
+  });
+  const parsed = B.parseBackup(legacyBackupJson);
+  const cmds = B.restoreSteps(parsed).map((s) => s.cmd);
+  assert.equal(cmds.some((c) => c.includes("backoff.multiplier")), false);
 });

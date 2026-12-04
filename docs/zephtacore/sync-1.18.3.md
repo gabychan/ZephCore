@@ -80,13 +80,13 @@ release notes), MeshCore re-contention (ztc ADR 0019 amendment: upstream LBT rep
 
 1. Bench tests: mixed MeshCore/Meshtastic traffic, `get password` from the web backup, LR11xx/LR20xx reception under
    load, RX duty cycle, nRF52 BLE/power, ESP32 boot/OTA.
-2. Land on `fork/dev` (ADR 0031 §2), after the bench tests:
+2. Landed on `fork/dev` (`107b70eb`, `Merge ZephCore 1.18.3 (rebuild)`); `master` still remains to be updated the same way after the bench tests:
    ```sh
-   M=$(git commit-tree 'sync/1.18.3^{tree}' -p fork/dev -p sync/1.18.3 -m "Merge ZephCore 1.18.3 (rebuild)")
-   git diff --quiet "$M" sync/1.18.3 && git merge-base --is-ancestor 1.18.3-zephcore "$M"
-   git push fork "$M":refs/heads/dev
+   M=$(git commit-tree 'fork/dev^{tree}' -p fork/master -p fork/dev -m "Merge ZephCore 1.18.3 (rebuild)")
+   git diff --quiet "$M" fork/dev && git merge-base --is-ancestor 1.18.3-zephcore "$M"
+   git push fork "$M":refs/heads/master
    ```
-   then `master` the same way. From then on the merge base with upstream is `1.18.3-zephcore`.
+   From then on the merge base with upstream is `1.18.3-zephcore`.
 3. Upstream PRs from the backlog in UPSTREAM_SYNC.md §3 (none opened yet).
 4. Fewer seams: the `zephtacore` variant from one manifest file instead of 37 `zephcore.yml` edits; 510-contact
    lines out of upstream `board.conf` files; `0003` patch maintained as a Zephyr branch.

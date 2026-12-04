@@ -69,6 +69,13 @@ line | zephcore/cmake/zephyr_new_files.cmake | - | guard dropped: upstream 1.18.
 line | docs/* | - | fork docs moved to docs/zephtacore/ or rewritten for 1.18.3 (review 2026-12-04)
 line | SECURITY.md | - | ztc ADR references
 line | .github/workflows/*.yml | - | F's concurrency groups, SHA pins and ::group:: markers left out (no failure they fix); compile-only and release fixes restored
+line | custom_builder_web/js/node-backup.js | key: "gps", get: "gps" | 1.18.3 gps replies start with "> "; parser accepts optional "> "
+line | custom_builder_web/js/node-backup.js | backoff.multiplier | upstream 1.18.3 removed backoff.multiplier; replaced by 1.18.3 settings
+line | tests/web/node-backup.test.js | backoff.multiplier | backoff.multiplier moved to legacy-restore compatibility test
+line | tests/web/node-backup.test.js | "gps": "off" | REPEATER fixture updated to 1.18.3 "> off, periodic (900s)" reply
+line | tests/web/node-backup.test.js | assert.equal(key in backup.settings | extended omitted-settings check for gps.firstfix and twin.guard
+line | tests/web/node-backup.test.js | "get gps duty": "> 900" | extended bare-replies check for gps.firstfix
+line | tests/web/node-backup.test.js | "set cad.offset -3" | extended command list with cad.ceiling, gps.firstfix, twin.guard
 
 # Upstream lines the fork replaces
 upline | .github/workflows/build.yml | kiss_modem | built in the compile-only loop
