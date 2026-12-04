@@ -921,6 +921,7 @@ static void lr20xx_apply_modem_config(struct lr20xx_data *data,
 	/* DCDC workaround removed — LDO mode, RadioLib doesn't do it */
 
 	lr20xx_radio_lora_pkt_params_t pkt = {
+		/* ZTC: per-frame TX preamble */
 		.preamble_len_in_symb = tx_mode ? lr20xx_tx_preamble(data) : mc->preamble_len,
 		.pkt_mode = LR20XX_RADIO_LORA_PKT_EXPLICIT,
 		.pld_len_in_bytes = 255,
@@ -1014,6 +1015,7 @@ static uint32_t lr20xx_max_payload_ms(struct lr20xx_data *data);
 
 /* Packet parameters with the given payload length. In explicit-header RX the
  * length is a filter: longer packets end in a header error. */
+/* ZTC: tx selects the per-frame TX preamble */
 static void lr20xx_set_pkt_params(struct lr20xx_data *data, uint8_t pld_len, bool tx)
 {
 	lr20xx_radio_lora_pkt_params_t pkt = {
@@ -1493,7 +1495,7 @@ static void lr20xx_tx_stage(struct lr20xx_data *data, const struct lr20xx_config
 	lr20xx_system_clear_errors(ctx);
 	lr20xx_system_clear_irq_status(ctx, LR20XX_SYSTEM_IRQ_ALL_MASK);
 	lr20xx_apply_modem_config(data, cfg, true);
-	lr20xx_set_pkt_params(data, (uint8_t)data_len, true);
+	lr20xx_set_pkt_params(data, (uint8_t)data_len, true);  /* ZTC: TX preamble */
 	lr20xx_radio_fifo_clear_tx(ctx);
 	lr20xx_radio_fifo_write_tx(ctx, buf, (uint16_t)data_len);
 }
@@ -1564,15 +1566,16 @@ static void lr20xx_rx_rearm_prep(const struct device *dev)
 	lr20xx_system_clear_irq_status(&data->hal_ctx, LR20XX_SYSTEM_IRQ_ALL_MASK);
 	lora_radio_zc_rx_reset(dev);
 	lr20xx_apply_side_detectors(data, true);
-	lr20xx_set_pkt_params(data, 255, false);
+	lr20xx_set_pkt_params(data, 255, false);  /* ZTC: RX preamble */
 	CHECK_CMD(&data->hal_ctx, "rx set_pkt_params");
-	/* ZTC: CAD_LBT (cad_tx_start) stages tx_sync_word before CAD; if CAD
-	 * returns busy, lora_radio_zc resumes RX via rx_rearm_prep without
-	 * calling rx_prepare, so restore the RX sync word here. */
-	if (data->rx_sync_word != 0 || data->tx_sync_word != 0) {
-		uint8_t sync = data->rx_sync_word ? data->rx_sync_word
-			     : (data->modem_cfg.public_network ? 0x34 : 0x12);
-		lr20xx_radio_lora_set_syncword(&data->hal_ctx, sync);
+	/* ZTC: a CAD_LBT that found the channel busy resumes RX here, without
+	 * rx_prepare, on the TX word it staged: restore the RX word when they differ. */
+	uint8_t def = data->modem_cfg.public_network ? 0x34 : 0x12;
+	uint8_t rx_sync = data->rx_sync_word ? data->rx_sync_word : def;
+	uint8_t tx_sync = data->tx_sync_word ? data->tx_sync_word : def;
+
+	if (rx_sync != tx_sync) {
+		lr20xx_radio_lora_set_syncword(&data->hal_ctx, rx_sync);
 		CHECK_CMD(&data->hal_ctx, "rx set_syncword");
 	}
 }
@@ -1793,6 +1796,7 @@ static uint32_t lr20xx_lora_airtime(const struct device *dev,
 		ceilf((8.0f * data_len - 4.0f * sf + 28.0f + 16.0f) /
 		      (4.0f * (sf - 2.0f * de))) * cr,
 		0.0f);
+	/* ZTC: per-frame TX preamble */
 	float t_preamble = (lr20xx_tx_preamble(data) + 4.25f) * ts;
 	float t_payload = n_payload * ts;
 
@@ -2443,7 +2447,8 @@ static const struct lora_radio_zc_ops lr20xx_zc_ops = {
 		    LR20XX_SYSTEM_IRQ_LORA_HEADER_ERROR,
 	/* DS §6.3.8: any NSS edge in the duty-cycle sleep phase ends the cycle */
 	.dc_no_poll = true,
-	.busy_when_contended = false,
+	/* ZTC: a contended lock during RX is the interrupt work on a packet */
+	.busy_when_contended = true,
 	.irq_peek = lr20xx_zc_irq_peek,
 	.irq_clear = lr20xx_zc_irq_clear,
 	.lbt = lr20xx_zc_lbt,

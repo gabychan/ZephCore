@@ -850,7 +850,6 @@ bool LoRaRadio::startSendRawNoLbt(const uint8_t *bytes, int len)
 bool LoRaRadio::sendRaw(const uint8_t *bytes, int len, bool lbt)
 {
 	if (len > (int)sizeof(_tx_buf)) {
-		_lbt_gate++;
 		_last_tx = LAST_TOO_LONG;
 		_tx_refusal = -EINVAL;  /* ZTC: RADIO-4 */
 		return false;
@@ -1458,14 +1457,17 @@ void LoRaRadio::imageCalMaintenance(uint32_t now)
 		return;
 	}
 
-	_image_cal_confirming = false;
 	LOG_INF("imagecal: chip temp moved %d C (%d -> %d) — recalibrating",
 		delta, (int)_image_cal_last_temp_c, (int)temp_c);
-	/* ZTC: RADIO-6 — advance temperature stamp only when calibration actually ran */
-	if (hwRecalibrate()) {
-		startReceive();
-		_image_cal_last_temp_c = temp_c;
+	/* ZTC: RADIO-6: a deferred recalibration keeps the confirmed delta and
+	 * the reference, and is retried after IMAGE_CAL_CONFIRM_MS. */
+	if (!hwRecalibrate()) {
+		_image_cal_wait_ms = IMAGE_CAL_CONFIRM_MS;
+		return;
 	}
+	_image_cal_confirming = false;
+	startReceive();
+	_image_cal_last_temp_c = temp_c;
 }
 
 void LoRaRadio::recoverRxState()

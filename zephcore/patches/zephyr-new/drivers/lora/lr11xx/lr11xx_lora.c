@@ -319,6 +319,7 @@ static void lr11xx_apply_modem_config(struct lr11xx_data *data,
 	lr11xx_radio_set_lora_mod_params(ctx, &mod);
 
 	lr11xx_radio_pkt_params_lora_t pkt = {
+		/* ZTC: per-frame TX preamble */
 		.preamble_len_in_symb = tx_mode ? lr11xx_tx_preamble(data) : mc->preamble_len,
 		.header_type = LR11XX_RADIO_LORA_PKT_EXPLICIT,
 		.pld_len_in_bytes = 255,
@@ -534,6 +535,7 @@ static int lr11xx_tx_start(const struct device *dev, const uint8_t *buf, uint32_
 
 	/* Set TX packet length */
 	lr11xx_radio_pkt_params_lora_t pkt = {
+		/* ZTC: per-frame TX preamble */
 		.preamble_len_in_symb = lr11xx_tx_preamble(data),
 		.header_type = LR11XX_RADIO_LORA_PKT_EXPLICIT,
 		.pld_len_in_bytes = (uint8_t)data_len,
@@ -766,6 +768,7 @@ static uint32_t lr11xx_airtime(const struct device *dev, uint32_t data_len)
 		.ldro = lr11xx_ldro(mc),
 	};
 	lr11xx_radio_pkt_params_lora_t pkt = {
+		/* ZTC: per-frame TX preamble */
 		.preamble_len_in_symb = lr11xx_tx_preamble(data),
 		.header_type = LR11XX_RADIO_LORA_PKT_EXPLICIT,
 		.pld_len_in_bytes = (uint8_t)data_len,
@@ -1360,7 +1363,8 @@ static const struct lora_radio_zc_ops lr11xx_zc_ops = {
 	.irq_gate = LR11XX_SYSTEM_IRQ_PREAMBLE_DETECTED |
 		    LR11XX_SYSTEM_IRQ_SYNC_WORD_HEADER_VALID | LR11XX_SYSTEM_IRQ_HEADER_ERROR,
 	.dc_no_poll = true,
-	.busy_when_contended = false,
+	/* ZTC: a contended lock during RX is the interrupt work on a packet */
+	.busy_when_contended = true,
 	.irq_peek = lr11xx_zc_irq_peek,
 	.irq_clear = lr11xx_zc_irq_clear,
 	.lbt = lr11xx_zc_lbt,
