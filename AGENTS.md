@@ -95,3 +95,11 @@ touch before writing code. Decisions are in `docs/adr/`.
 - Which boards it was built for, and which hardware it actually ran on. Never claim hardware verification that
   was not done.
 - Flash and RAM delta when code is added to a common path.
+
+## ZephtaCore fork rules
+
+Follow [ADR 0031](docs/adr/ztc/0031-upstream-sync-and-fork-seams.md) and [UPSTREAM_SYNC.md](docs/zephtacore/UPSTREAM_SYNC.md) before changing code or syncing upstream:
+- Keep edits inside upstream-owned files minimal, fenced with `// ZTC:` (`# ZTC:` in CMake/Kconfig), and recorded in the Seam Inventory; put fork logic in sidecar files (`*_ztc.*`, `zephcore/helpers/meshtastic/`).
+- Put fork ADRs in `docs/adr/ztc/`, fork docs in `docs/zephtacore/`, build/Kconfig additions in `zephcore/zephtacore.cmake` and `zephcore/Kconfig.zephtacore`, and fork host tests in `tests/unit/ztc_*_tests.cpp` via `tests/CMakeLists.ztc.cmake`.
+- Never delete upstream `releasenotes/RELEASE_NOTES_*-zephcore.md` and never run `git merge -s ours` against upstream.
+- Keep MeshCore behaviour faithful to upstream ZephCore; log generic non-Meshtastic fixes in the Upstream PR Backlog (`docs/zephtacore/UPSTREAM_SYNC.md`).

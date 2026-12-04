@@ -97,3 +97,6 @@ if(ZEPHCORE_TEST_SANITIZERS)
   target_compile_options(zephcore_unit PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
   target_link_options(zephcore_unit PRIVATE -fsanitize=address,undefined -no-pie)
 endif()
+
+# ZTC: fork host test additions
+include(${CMAKE_CURRENT_LIST_DIR}/CMakeLists.ztc.cmake)

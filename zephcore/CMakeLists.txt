@@ -874,3 +874,6 @@ if(ADAFRUIT_NRFUTIL AND ZEPHCORE_PLATFORM STREQUAL "nrf52")
 else()
   message(STATUS "DFU zip generation: DISABLED (adafruit-nrfutil not found)")
 endif()
+
+# ZTC: fork build additions
+include(${CMAKE_CURRENT_SOURCE_DIR}/zephtacore.cmake)

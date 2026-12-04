@@ -1489,4 +1489,7 @@ config ZEPHCORE_UI_DESIGN_JOYSTICK
 
 endmenu
 
+# ZTC: fork Kconfig additions
+rsource "Kconfig.zephtacore"
+
 endmenu
