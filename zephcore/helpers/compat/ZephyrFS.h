@@ -61,7 +61,8 @@ public:
 	explicit ZephyrFS(const char *root) : _root(root) {}
 
 	bool exists(const char *path);
-	/* "r" (default): read. "w": truncate or create, then write. */
+	/* "r" (default): read. "w": write <path>.tmp, renamed over path on close
+	 * only if every write and the sync succeeded. */
 	File open(const char *path, const char *mode = "r", bool create = false);
 	bool remove(const char *path);
 	bool mkdir(const char *path);

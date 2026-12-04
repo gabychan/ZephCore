@@ -177,7 +177,7 @@ struct NodePrefs {
 	 * their offsets in both legacy layouts; do not reuse. */
 	uint8_t _reserved_apc_enabled;
 	uint8_t _reserved_apc_margin;
-	uint8_t meshtimesync;           // 1 = mesh time-sync clock correction on (default off)
+	uint8_t meshtimesync;           // 1 = mesh time-sync clock correction on (default on)
 	uint8_t cad_auto;               // 1 = adaptive-CAD staircase acts on probe stats (default ON)
 	int8_t cad_offset;              // operating detPeak offset from family base (CAD_OFFSET_MIN..MAX, -8..+12)
 	uint8_t probe_interval;         // seconds between periodic radio measurements:
@@ -268,7 +268,7 @@ struct NodePrefs {
 	fw::Prefs mtfw;                 // the same for Meshtastic (repeater); prefs.json zc{} mfw_*
 	vroom::Config vroom;            // virtual room server in repeater; prefs.json z_room{}
 #ifdef CONFIG_ZEPHTACORE_MESHTASTIC
-	/* The Meshtastic side of Zephtacore; prefs.json mt{} (ADR 0013). */
+	/* The Meshtastic side of Zephtacore; prefs.json mt{} (ztc ADR 0013). */
 	mt::RepeaterPrefs mt;
 #endif
 };

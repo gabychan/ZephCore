@@ -37,10 +37,6 @@ ZephCore is a LoRa mesh networking firmware running on Zephyr RTOS. It supports 
 
 Supported hardware: nRF52840, nRF54L15, nRF54LM20A, ESP32 (classic PICO-D4 and C3/C6/S3), EFR32MG24, and STM32WL (LoRa-E5). Radios: SX126x family (SX1261/62/68, LLCC68, STM32WL sub-GHz), LR1110, SX127x (SX1272/76/78, loramac-node backend), and LR2021 (validated on the MeshTracker X1). A native Linux port runs the full stack on SBCs (Femtofox, Raspberry Pi) via Zephyr `native_sim` — see `LINUX_NATIVE.md`.
 
-### Public installer and guides
-
-The ZephtaCore Pages site serves the installer, node configurator and guides in Spanish and English (`custom_builder_web/`). Its firmware catalog comes from the selected GitHub release, using `zephtacore` variants (`boards/common/zephtacore.conf`).
-
 ### Upstream Relationship
 
 ZephCore is a port of [Arduino MeshCore](https://github.com/meshcore-dev/MeshCore). The core mesh protocol (Mesh.cpp, Dispatcher.cpp, Packet.cpp, Identity.cpp, Utils.cpp) is shared code. Adapters (`adapters/`) bridge MeshCore's HAL interfaces to Zephyr APIs. Binary file formats (prefs, contacts, channels) are byte-compatible with Arduino MeshCore.
@@ -309,11 +305,7 @@ Flood and direct forwards (repeater, room server, companion off-grid repeat) wai
 
 **Initial-Flood Jitter (companion-only)**
 
-Companions spread their originated floods with `getInitialFloodJitter()`, a fixed `20..150 ms`. `Mesh::passivelyTrackFloods()` stays false on every role, so a companion's estimate only warms from what it forwards in off-grid repeat. Repeaters keep an initial jitter of 0. Ping-bot flood replies (`Mesh::_flood_is_reply`) use `computeForwardDelay()` instead via `Mesh::originFloodDelay()`.
-
-**Meshtastic (foreign-frame) re-contention**
-
-MeshCore forwards and retries follow `1.18.3` `LbtBackoff` above. Meshtastic frames queued with `Dispatcher::sendForeign()` draw from their `mt::TxWindow` (`Origin`, `Client`, `Router`, `Late`, `LateHeard`) and `Dispatcher::recontendForeign()` re-draws waiting foreign frames after every heard or sent frame so foreign traffic never disrupts MeshCore timing (`ADR 0028`). The event loop keeps one TX wake (`notifyTxQueued` keeps the soonest deadline), and `Dispatcher::msUntilNextMaintenance()` exposes an abandoned-TX expiry deadline.
+Companions spread their originated floods with `getInitialFloodJitter()`, a fixed `20..150 ms`. `Mesh::passivelyTrackFloods()` stays false on every role, so a companion's estimate only warms from what it forwards in off-grid repeat. Repeaters keep an initial jitter of 0.
 
 **CLI**
 
@@ -466,7 +458,7 @@ The poll path is otherwise non-destructive — IRQ bits are cleared only by the 
 
 ### 5.2.2 CAD-Timeout Recovery
 
-`Dispatcher::checkSend()` tracks `cad_busy_start` while `isReceiving()` keeps the TX gate closed; every reception that ends resets it. If `getRxStuckDuration()` elapses (max(10 s, 3 x max-packet airtime); upstream uses `getCADFailMaxDuration()`, 4 s from the first hold), the dispatcher calls `_radio->recoverRxState()` and then tries the pending transmit. That attempt still passes the final `isReceiving()` gate and the driver's LBT CAD, so a fresh busy reading re-queues it; nothing is transmitted over a CAD busy, except a packet past `cad.ceiling` (§5.2). Each `getCADFailMaxDuration()` streak of LBT refusals and each RX-stuck recovery is counted per cause in `TxStall` (`zc.tx.stalls`). `LoRaRadio::recoverRxState()` does:
+`Dispatcher::checkSend()` tracks `cad_busy_start` while `isReceiving()` keeps the TX gate closed; every reception that ends resets it. If `getRxStuckDuration()` elapses (max(10 s, 3 x max-packet airtime); upstream uses `getCADFailMaxDuration()`, 4 s from the first hold), the dispatcher calls `_radio->recoverRxState()` and then tries the pending transmit. That attempt still passes the final `isReceiving()` gate and the driver's LBT CAD, so a fresh busy reading re-queues it; nothing is transmitted over a CAD busy, except a packet past `cad.ceiling` (§5.2). `LoRaRadio::recoverRxState()` does:
 
 ```cpp
 hwCancelReceive();              // ends the reception: standby, then sleep
@@ -695,7 +687,7 @@ mesh::Mesh
 ### 6.2 CompanionMesh
 
 Handles the binary BLE protocol with ~50 command opcodes. Key features:
-- **Offline queue**: circular buffer with peek/confirm pattern (survives BLE drops); `CONFIG_ZEPHCORE_OFFLINE_QUEUE_SIZE`, default 256 frames (lowered on RAM-bound boards)
+- **Offline queue**: circular buffer with peek/confirm pattern (survives BLE drops); `CONFIG_ZEPHCORE_OFFLINE_QUEUE_BYTES` (ZephtaCore sizes it in bytes: `zephtacore/ARCHITECTURE.md`)
 - **ACK tracking**: 8-slot table, computes expected ACK = SHA256(secret + hash)[0:4]
 - **Contact iteration**: Streaming protocol with `lastmod` filtering for incremental sync. The dump advances only
   while a client is connected and every connected transport has room; it is cancelled when the last client leaves
@@ -798,7 +790,7 @@ repeater's `StatsFormatHelper` JSON, so `stats-core`/`stats-radio`/
 **Notices ride the offline queue** — emitted while nothing is connected, they
 are delivered on the first app connect/sync. RAM-backed: lost on reboot (the
 restart-reason message partially compensates) and bounded by
-`CONFIG_ZEPHCORE_OFFLINE_QUEUE_BYTES` (default 22656 B, `OfflineQueue`, ADR 0030).
+`CONFIG_ZEPHCORE_OFFLINE_QUEUE_BYTES`.
 
 **Settings** (companion `v.*` CLI namespace, prefs offsets 152–154 plus
 `v_contact_flags` at 166):
@@ -857,14 +849,6 @@ runs both sides' `loop()` and maintenance, with one TX-drain wake per side.
 
 Build with `boards/common/forwarder.conf` plus a conf that adds `lora1` (rak4631: `rak13300.conf`). User view:
 `docs/FORWARDER.md`.
-
-### 6.3.2 ZephtaCore Extensions
-
-- **Meshtastic Bridge** (`app/MtRelayPort.{h,cpp}`, `app/RepeaterMeshtastic.cpp`, `app/CompanionMeshtastic.cpp`, `helpers/meshtastic/`): Shares one LoRa radio with MeshCore via dual sync word (`0x2B` / `0x12`), queuing foreign frames through `Dispatcher::sendForeign()` / `Mesh::relayForeign()` (`ForeignTail` slots for >184 B payloads). Implements PKI direct messages (`MtKeyFile`, `mtkeys`), NodeInfo/Position/Telemetry/TraceRoute modules, `mt.zerohop` (`MtZeroHop`), and `OK to MQTT` flagging.
-- **Virtual Room Server** (`app/RepeaterRoom.cpp`, `helpers/VirtualRoom.h`): Secondary `ADV_TYPE_ROOM` identity (`/lfs/repeater/room.id`, `/lfs/repeater/room_acl`) hosted inside `RepeaterMesh` under `CONFIG_ZEPHCORE_REPEATER_ROOM`.
-- **Receive Limits & Ping Bot** (`helpers/McFirewall.h`, `helpers/PingBot.h`, `helpers/RxStats.h`, `helpers/NeighbourList.h`): Per-protocol flood filtering (`mc.fw.*` / `mt.fw.*`), `#bot`/`Bots` ping replies with path resolution, hop/relay histograms, and 16-entry RAM neighbour tables.
-- **Rescue Copy** (`adapters/datastore/RescueCopy.{h,cpp}`): Mirrors repeater/room identity, `prefs.json`, regions, and `room.id` into settings NVS (`ADR 0021`) so corrupted or missing files recover on boot.
-- **E-Paper Dashboard** (`helpers/ui/ui_dash.h`, `helpers/ui/ui_dash_fmt.h`, `helpers/ui-button/ui_pages.c`): Side-by-side MeshCore + Meshtastic overview screen on ≥192×192 monochrome panels (ThinkNode M1).
 
 ### 6.4 RoomServerMesh
 

@@ -16,6 +16,18 @@ Built on **ZephCore `1.18.3-zephcore`** (`c6e4958c`) and Zephyr `add26c03`.
 - **Virtual Room Server (`mc.room.*`) & Extension CLI (`mt.*`, `mc.*`, `zc.*`):** Secondary room identity/ACL on repeaters and structured `help` tree.
 - **Reliability & Hardware:** Settings NVS rescue copy (`zc.rescue`, ADR 0021), atomic `ZephyrFS` writes, LPCOMP battery-wake low-battery shutdown (`gat562_30s`, `promicro_sx1262`, ADR 0017), 510 contacts on capable boards, byte-budget companion offline queue (`CONFIG_ZEPHCORE_OFFLINE_QUEUE_BYTES`, ADR 0030), e-paper MeshCore/Meshtastic dashboard, and ZephtaCore Web Builder & Flasher (`custom_builder_web/`).
 
+## What changes for users of 1.18.2-ztc.4
+
+- **Busy channel, MeshCore packets:** they now follow upstream's listen-before-talk retry (`LbtBackoff`, `cad.ceiling`)
+  instead of the fork's re-draw of ztc ADR 0019, which now applies to Meshtastic frames only. `get/set backoff.multiplier`
+  is gone and a saved value is ignored.
+- **Receive limits (`mc.fw.*`):** a flood REQ, RESPONSE, TXT_MSG, PATH or ANON_REQ addressed to this repeater, or to its
+  virtual room, is no longer screened: upstream keeps every packet for this node before any filter runs.
+- **Virtual room login:** a password login only raises a known client's role, never lowers it, as upstream's room server
+  does. A client is lowered by `mc.room.access readonly|private`, not by logging in with a weaker password.
+- **510 contacts:** going back to a firmware with fewer contacts keeps only the first ones it loads; the rest are lost at
+  its next save.
+
 ## Sync Architecture (ADR 0031)
 
 - Rebuilt onto `1.18.3-zephcore` with a Thin-Seam & Sidecar layout (`zephcore/zephtacore.cmake`, `tests/CMakeLists.ztc.cmake`, `docs/adr/ztc/`, `docs/zephtacore/UPSTREAM_SYNC.md`) leaving upstream MeshCore-ported files and upstream unit test suites free of fork feature bloat.
