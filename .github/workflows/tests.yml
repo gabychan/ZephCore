@@ -23,3 +23,5 @@ jobs:
       - uses: actions/checkout@v6
       # The runner image ships Python 3.12, CMake, Ninja and GCC.
       - run: python3 tests/run.py run --sanitize
+      - run: python3 -m unittest discover -s tests/harness_tests -v
+      - run: node --test tests/web/*.test.*

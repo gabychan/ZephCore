@@ -4,7 +4,13 @@ name: build firmware
 
 on:
   push:
-    branches: [ "master" ]
+    branches: [ "master", "zephtacore" ]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish this validated firmware build
+        type: boolean
+        default: false
 
 # Queue, never cancel: a cancelled release run can leave no release at all.
 concurrency:
@@ -19,13 +25,15 @@ env:
   python_version: 3.12
   toolchains: arm-zephyr-eabi:xtensa-espressif_esp32s3_zephyr-elf:xtensa-espressif_esp32_zephyr-elf:riscv64-zephyr-elf
   # "true": mark the release pre-release and skip publish-catalog (firmware-dist keeps the last release).
-  prerelease: "false"
+  prerelease: "true"
 
 # Runner image and third-party actions are pinned (third-party to a commit SHA, version in a comment).
 
 jobs:
   # Warms the west modules cache (with both BLE blobs); the only writer of that cache.
   setup-zephyr:
+    outputs:
+      prerelease: ${{ env.prerelease }}
     runs-on: ubuntu-24.04
 
     steps:
@@ -85,11 +93,21 @@ jobs:
     - name: build firmwares
       run: bash build.sh nrf
 
-    # Roles no manifest publishes: compiled, not packaged.
-    - name: compile-only roles
+    # Roles and fragments no manifest publishes: compiled, not packaged.
+    - name: compile-only roles and fragments
       run: |
-        west build -b rak4631 zephcore --pristine -- -DEXTRA_CONF_FILE="boards/common/kiss_modem.conf"
+        set -e
+        west build -b rak4631 zephcore --pristine
         west build -b rak4631 zephcore --pristine -- -DEXTRA_CONF_FILE="boards/common/forwarder.conf;boards/nrf52840/rak4631/rak13300.conf"
+        for conf in \
+          kiss_modem \
+          room_server \
+          healthcheck \
+          packet_logging \
+          hangdebug \
+          gps_debug; do
+          west build -b rak4631 zephcore --pristine -- -DEXTRA_CONF_FILE="boards/common/${conf}.conf"
+        done
 
     - name: ccache stats
       if: always()
@@ -295,8 +313,11 @@ jobs:
         overwrite: true
 
   create-release:
-    needs: [build-nrf, build-esp32-companions, build-esp32-repeaters, build-linux,
+    needs: [setup-zephyr, build-nrf, build-esp32-companions, build-esp32-repeaters, build-linux,
             build-swd]
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      (needs.setup-zephyr.outputs.prerelease != 'true' || inputs.publish_release)
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -358,13 +379,20 @@ jobs:
           echo "notes_path=${RUNNER_TEMP}/empty_notes.md" >> $GITHUB_OUTPUT
         fi
 
-    # Delete an existing release and tag of this version so the rebuild replaces it.
-    - name: replace existing release for this version
+    # Replace an existing stable release for this version instead of piling onto it.
+    # Prereleases keep their first validated binaries unless updated via release bump.
+    - name: check whether to publish this version
+      id: release_exists
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         tag="${{ steps.tag.outputs.release_tag }}"
         if gh release view "$tag" >/dev/null 2>&1; then
+          if [[ "${{ env.prerelease }}" == "true" ]]; then
+            echo "Prerelease $tag is already published. Keeping its original binaries."
+            echo "keep=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "Existing release $tag found — deleting it (and its tag) so this build replaces it"
           gh release delete "$tag" --yes --cleanup-tag || true
         else
@@ -372,6 +400,7 @@ jobs:
         fi
 
     - name: create release
+      if: steps.release_exists.outputs.keep != 'true'
       uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="es" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title data-en="Help and CLI reference | ZephtaCore">ZephtaCore · Centro de Ayuda &amp; Referencia CLI</title>
+    <meta
+      name="description"
+      content="Documentación completa y referencia interactiva de comandos ZephCore y ZephtaCore CLI: namespace mt.*, mc.*, firewall, ping bot, repetidores solares y guías paso a paso."
+    />
+    <link rel="icon" type="image/png" href="../assets/zephtacore-mark.png" />
+    <link rel="stylesheet" href="../css/theme.css" />
+    <link rel="stylesheet" href="../css/layout.css" />
+    <link rel="stylesheet" href="../css/docs.css" />
+    <link rel="stylesheet" href="../css/site.css" />
+    <script src="../js/site.js"></script>
+    <script src="../js/theme.js"></script>
+    <script src="../js/commands-db.js"></script>
+    <script src="../js/docs.js"></script>
+  </head>
+  <body>
+    <header class="site-nav" data-site-header></header>
+
+    <main id="main" class="container page-content">
+      <div class="section-header text-left">
+        <h1 class="section-title"><span data-en="Help">Ayuda</span></h1>
+        <p class="section-desc">
+          <span data-en="Find setup guides, troubleshoot a node or look up a CLI command.">Encuentra guías de puesta en marcha, resuelve problemas del nodo o consulta un comando CLI.</span>
+        </p>
+      </div>
+
+      <!-- Quick Tutorial Links Grid -->
+      <div class="grid-3" style="margin-bottom: 2.5rem;">
+        <div class="card">
+          <h3 class="card-title" style="font-size: 1.05rem;">
+            <a href="guia-inicio.html"><span data-en="Quick start">Primeros pasos</span></a>
+          </h3>
+          <p class="card-subtitle" style="line-height: 1.5; margin-top: 0.4rem;">
+            <span data-en="Install, pair the MeshCore app, set up Meshtastic and troubleshoot.">Cómo flashear tu placa, emparejar por BLE con la app MeshCore y habilitar los canales Meshtastic.</span>
+          </p>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title" style="font-size: 1.05rem;">
+            <a href="repetidor-solar.html"><span data-en="Set up a repeater">Configurar un repetidor</span></a>
+          </h3>
+          <p class="card-subtitle" style="line-height: 1.5; margin-top: 0.4rem;">
+            <span data-en="Configure a repeater, choose a relay policy and back up the node.">Ajustes para nodos autónomos: Zero-Hop, políticas de retransmisión, firewall anti-spam y bajo consumo.</span>
+          </p>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title" style="font-size: 1.05rem;">
+            <a href="arquitectura-dual.html"><span data-en="How it works">Cómo funcionan las dos redes</span></a>
+          </h3>
+          <p class="card-subtitle" style="line-height: 1.5; margin-top: 0.4rem;">
+            <span data-en="See how one radio receives traffic from both networks.">Explicación a fondo del registro híbrido 0x14B4, derivación de claves y backoff reactivo por SNR.</span>
+          </p>
+        </div>
+      </div>
+
+      <!-- Interactive Command Builder Tool -->
+      <div class="cmd-builder-card" id="constructor">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem; flex-wrap: wrap; gap: 0.5rem;">
+          <h3 class="card-title" style="font-size: 1.15rem; color: var(--text-primary);">
+            <span data-en="CLI command builder">🛠️ Constructor Visual de Comandos CLI</span>
+          </h3>
+        </div>
+        <p class="card-subtitle" style="color: var(--text-secondary); margin-bottom: 1rem;">
+          <span data-en="Choose an action and command to see the exact syntax.">Selecciona la acción y el comando para generar la sintaxis exacta sin tener que memorizarla:</span>
+        </p>
+
+        <div class="cmd-builder-grid">
+          <div>
+            <label class="form-label" for="cbAction"><span data-en="Action">Acción</span></label>
+            <select id="cbAction" class="form-control">
+              <option value="get" data-en="get (read)">get (Leer)</option>
+              <option value="set" data-en="set (write)">set (Escribir)</option>
+            </select>
+          </div>
+
+          <div>
+            <label class="form-label" for="cbCommand"><span data-en="Command">Comando</span></label>
+            <select id="cbCommand" class="form-control"></select>
+          </div>
+
+          <div>
+            <label class="form-label" for="cbParams"><span data-en="Parameter / value">Parámetro / Valor</span></label>
+            <input type="text" id="cbParams" class="form-control" placeholder="Valor..." data-en-placeholder="Value…" />
+          </div>
+        </div>
+
+        <!-- Dynamic Contextual Command Info Box -->
+        <div id="cbInfoBox" class="cb-info-box">
+          <div class="cb-info-header">
+            <div class="cb-info-title-wrap">
+              <span class="cb-info-icon">💡</span>
+              <strong id="cbInfoName" class="cb-info-name">zc.info</strong>
+              <span id="cbInfoCatBadge" class="tag-badge tag-cyan" style="font-size: 0.68rem;"><span data-en="Diagnostics">Diagnóstico</span></span>
+              <span id="cbInfoTypeBadge" class="tag-badge" style="font-size: 0.68rem; background: var(--bg-surface-elevated); border: 1px solid var(--border-card); color: var(--text-muted);">get</span>
+            </div>
+            <span id="cbInfoDefault" class="cb-info-default" style="font-size: 0.74rem; color: var(--text-muted); font-family: var(--font-mono);"></span>
+          </div>
+
+          <p id="cbInfoDesc" class="cb-info-desc">
+            <span data-en="Command description…">Descripción técnica del comando...</span>
+          </p>
+
+          <div id="cbInfoMeta" class="cb-info-meta">
+            <span id="cbInfoParams" class="cb-info-param-pill"></span>
+            <span id="cbInfoTags" class="cb-info-tags"></span>
+          </div>
+        </div>
+
+        <div class="cmd-builder-output">
+          <code id="cbOutput">zc.info</code>
+          <button id="btnCopyBuilder" class="btn btn-primary btn-sm" type="button">
+            <span data-en="Copy command">📋 Copiar Comando</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Search & Filters -->
+      <div class="search-container">
+        <span class="search-icon">🔍</span>
+        <input
+          type="text"
+          id="docsSearchInput"
+          class="search-input"
+          placeholder="Buscar comando, parámetro o concepto (ej. relay, ping, hops, firewall, cad, batt)..." data-en-placeholder="Search command, parameter or topic (e.g. relay, ping, hops, firewall, cad, batt)…"
+          autocomplete="off"
+        />
+      </div>
+
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; gap: 0.5rem;">
+        <div class="filter-pills">
+          <button class="filter-pill active" data-category="all" type="button"><span data-en="All">Todos</span></button>
+          <button class="filter-pill" data-category="meshtastic" type="button">Meshtastic (mt.*)</button>
+          <button class="filter-pill" data-category="meshcore" type="button">MeshCore (mc.*)</button>
+          <button class="filter-pill" data-category="diagnostico" type="button"><span data-en="Diagnostics and telemetry">Diagnóstico &amp; Telemetría</span></button>
+          <button class="filter-pill" data-category="sistema" type="button"><span data-en="System and battery">Sistema &amp; Batería</span></button>
+        </div>
+        <span id="commandsCount" style="font-family: var(--font-mono); font-size: 0.85rem; color: var(--text-muted);">
+          <span data-en="Loading commands…">Cargando comandos...</span>
+        </span>
+      </div>
+
+      <!-- Commands Dynamic List -->
+      <div id="commandsList"></div>
+    </main>
+
+    <footer class="container site-footer-links" data-site-footer></footer>
+  </body>
+</html>

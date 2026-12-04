@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="es" data-theme="dark">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title data-en="ZephtaCore | MeshCore and Meshtastic on one LoRa radio">ZephtaCore | MeshCore y Meshtastic en una radio LoRa</title>
+	<meta name="description" content="ZephtaCore es firmware abierto sobre Zephyr para usar MeshCore y Meshtastic con una sola radio LoRa.">
+	<link rel="icon" href="assets/zephtacore-mark.png" type="image/png">
+	<link rel="stylesheet" href="css/theme.css">
+	<link rel="stylesheet" href="css/layout.css">
+	<link rel="stylesheet" href="css/site.css">
+	<link rel="stylesheet" href="css/radio-scene.css">
+	<script src="js/site.js"></script>
+	<script src="js/theme.js"></script>
+	<script src="js/radio-scene.js" defer></script>
+</head>
+<body>
+	<header class="site-nav" data-site-header></header>
+	<main id="main">
+		<section class="container launch-hero">
+			<div>
+				<p class="launch-status" data-en="Public beta">Beta pública</p>
+				<h1>
+					<span data-en="One radio.">Una radio.</span><br>
+					<span data-en="Two meshes.">Dos redes.</span>
+				</h1>
+				<p class="launch-intro" data-en="Add Meshtastic to a MeshCore node with open firmware built on Zephyr. Chat through the MeshCore app or run a repeater for both networks.">
+					Añade Meshtastic a un nodo MeshCore con firmware abierto sobre Zephyr. Usa la app MeshCore para chatear o configura un repetidor para ambas redes.
+				</p>
+				<div class="launch-actions">
+					<a class="btn btn-primary" href="flasher.html" data-en="Install ZephtaCore">Instalar ZephtaCore</a>
+					<a class="launch-link" href="#caracteristicas" data-en="Explore features ↓">Ver características ↓</a>
+				</div>
+			</div>
+			<figure class="radio-scene" aria-labelledby="scene-title" aria-describedby="scene-explanation">
+				<div class="scene-stage">
+					<img class="scene-landscape" src="assets/repeater-ridge.webp" width="1400" height="788" alt="" fetchpriority="high">
+					<canvas id="sceneCanvas" aria-hidden="true"></canvas>
+					<span id="scene-title" class="scene-title" data-en="A repeater on air">Un repetidor en el aire</span>
+					<button type="button" id="scenePlayback" class="scene-playback" aria-label="Pausar animación" hidden>Pausar</button>
+					<span class="scene-network scene-meshcore">MeshCore</span>
+					<span class="scene-network scene-meshtastic">Meshtastic</span>
+					<span class="scene-hub"><img src="assets/zephtacore-mark.png" width="17" height="17" alt="">ZephtaCore</span>
+					<span class="scene-phase" id="scenePhase" aria-hidden="true"></span>
+				</div>
+				<div id="sceneControls" class="scene-controls" hidden>
+					<div role="group" aria-labelledby="scene-network-label">
+						<span id="scene-network-label" class="visually-hidden" data-en="Traffic to display">Tráfico que se muestra</span>
+						<button type="button" data-network="both" data-en="Both" aria-pressed="true">Ambas</button>
+						<button type="button" data-network="meshcore" aria-pressed="false">MeshCore</button>
+						<button type="button" data-network="meshtastic" aria-pressed="false">Meshtastic</button>
+					</div>
+				</div>
+				<figcaption id="scene-explanation">
+					<span data-en="In this simulation, the same radio receives frames from both networks and relays each frame on its own network.">En esta simulación, la misma radio recibe tramas de ambas redes y retransmite cada trama en su propia red.</span>
+					<span class="scene-params"><span data-en="Catalonia preset">Preset Cataluña</span> · 869.618 MHz · 62.5 kHz · SF7 · CR 4/6</span>
+				</figcaption>
+			</figure>
+		</section>
+		<section id="caracteristicas" class="firmware-section" aria-labelledby="firmware-title">
+			<div class="container launch-section">
+				<header class="launch-columns firmware-heading">
+					<h2 id="firmware-title" data-en="What you get with ZephtaCore">Qué aporta ZephtaCore</h2>
+					<p data-en="The features available on your node depend on the board and firmware role.">Las funciones disponibles en tu nodo dependen de la placa y del rol del firmware.</p>
+				</header>
+				<div class="firmware-list">
+					<article class="launch-columns firmware-row">
+						<h3 data-en="Messaging in both networks">Mensajes en las dos redes</h3>
+						<div>
+							<p data-en="Use Meshtastic #mt-* channels alongside your MeshCore channels in the MeshCore app. Send encrypted direct messages to compatible contacts whose public keys the node knows.">Usa canales Meshtastic #mt-* junto a los canales MeshCore en la app MeshCore. Envía mensajes directos cifrados a contactos compatibles cuya clave pública conoce el nodo.</p>
+							<p data-en="See delivery acknowledgements, repeats, replies and reactions to recent messages. Contacts appear on the map when they share their position.">Consulta confirmaciones, reenvíos, respuestas y reacciones de mensajes recientes. Ve en el mapa a los contactos que comparten su posición.</p>
+						</div>
+					</article>
+					<article class="launch-columns firmware-row">
+						<h3 data-en="One repeater for both networks">Un repetidor para las dos redes</h3>
+						<div>
+							<p data-en="Set the relay policy for each network. On Meshtastic, choose to relay essential traffic, all traffic or none. Adjust filters and use optional Zero-Hop for fixed neighbours.">Ajusta la política de retransmisión de cada red. En Meshtastic puedes reenviar tráfico esencial, todo o nada. Configura filtros y activa Zero-Hop para vecinos fijos si lo necesitas.</p>
+							<p data-en="Inspect relay, hop and neighbour statistics for each network.">Consulta estadísticas de repetidores, saltos y vecinos de cada red.</p>
+						</div>
+					</article>
+					<article class="launch-columns firmware-row">
+						<h3 data-en="Virtual room on the repeater">Sala virtual en el repetidor</h3>
+						<p data-en="Host a room with its own identity and open, read-only or private access. Members can retrieve posts when they reconnect.">Aloja una sala con identidad propia y acceso abierto, de solo lectura o privado. Sus miembros pueden recuperar publicaciones al volver a conectarse.</p>
+					</article>
+					<article class="launch-columns firmware-row">
+						<h3 data-en="Node diagnostics">Diagnóstico del nodo</h3>
+						<p data-en="Use ping bots on both networks and check packet counts, signal, battery or uptime. The ThinkNode M1 dashboard shows both networks side by side on its e-paper display.">Usa bots de ping en ambas redes y consulta paquetes, señal, batería o tiempo encendido. El dashboard del ThinkNode M1 muestra las dos redes en paralelo en su pantalla de tinta electrónica.</p>
+					</article>
+					<article class="launch-columns firmware-row">
+						<h3 data-en="Radio and power in the field">Radio y batería en campo</h3>
+						<p data-en="The firmware adapts channel detection and relay timing. Supported radios can save power by listening in cycles. Boards with battery wake can shut down on low battery and restart when it recovers.">El firmware adapta la detección de canal y los tiempos de reenvío. Los radios compatibles pueden ahorrar batería escuchando por ciclos. Las placas con despertar por batería pueden apagarse con batería baja y arrancar al recuperarse.</p>
+					</article>
+					<article class="launch-columns firmware-row">
+						<h3 data-en="Backup and recovery">Copias y recuperación</h3>
+						<p data-en="Back up and restore a repeater or room server over USB. Supported builds can recover identity and settings from a local copy after file system loss.">Guarda y restaura copias de un repetidor o un servidor de sala por USB. Las compilaciones compatibles pueden recuperar identidad y ajustes de una copia local si se pierde el sistema de archivos.</p>
+					</article>
+				</div>
+				<details class="firmware-details">
+					<summary data-en="More firmware functions and specialist roles">Más funciones y roles especializados</summary>
+					<ul>
+						<li data-en="Off-grid mode lets companions relay for their group, using an off-grid frequency and returning to their home frequency afterwards.">El modo off-grid permite a los companions retransmitir para su grupo en una frecuencia propia y volver después a su frecuencia habitual.</li>
+						<li data-en="Mesh time sync helps nodes without GPS agree on a time. Supported boards can report GPS, battery and available sensors and configure LEDs.">La sincronización de hora por malla ayuda a los nodos sin GPS a ponerse de acuerdo. Las placas compatibles pueden informar de GPS, batería y sensores disponibles y configurar los LEDs.</li>
+						<li data-en="Companions can use BLE or USB on supported hardware, with Wi-Fi on selected ESP32 boards. OTA is available on compatible builds.">Los companions pueden usar BLE o USB en hardware compatible y Wi-Fi en determinadas placas ESP32. Las compilaciones compatibles ofrecen actualización OTA.</li>
+						<li data-en="Selected ESP32 builds support a repeater MQTT uplink or a dedicated receive-only observer. The KISS modem role exposes raw LoRa frames to a host over USB.">Determinadas compilaciones para ESP32 permiten un repetidor con salida MQTT o un observador dedicado de solo escucha. El rol de módem KISS expone tramas LoRa a un equipo por USB.</li>
+						<li data-en="LR2021 builds can use the 2.4 GHz path on supported boards. Similar radio settings and keys are required for devices to communicate.">Las compilaciones LR2021 pueden usar la banda de 2,4 GHz en placas compatibles. Los equipos deben usar parámetros de radio y claves compatibles para comunicarse.</li>
+						<li data-en="The standalone room server is a separate role. Linux builds can run on supported boards with an external LoRa radio.">El servidor de sala autónomo es un rol independiente. Las compilaciones para Linux funcionan en placas compatibles con una radio LoRa externa.</li>
+					</ul>
+				</details>
+				<div class="launch-actions firmware-links">
+					<a class="launch-link" href="docs/arquitectura-dual.html" data-en="How it works →">Cómo funciona →</a>
+					<a class="launch-link" href="https://github.com/xejarque/ZephtaCore/blob/master/docs/zephtacore/README.md" data-en="Full protocol reference →">Referencia completa del protocolo →</a>
+				</div>
+			</div>
+		</section>
+		<section class="container launch-section launch-columns" aria-labelledby="use-title">
+			<h2 id="use-title" data-en="Set up your node">Configura tu nodo</h2>
+			<div class="launch-guides">
+				<a href="docs/guia-inicio.html">
+					<span class="launch-guide-title" data-en="Personal node">Nodo personal</span>
+					<span class="launch-guide-desc" data-en="Install as a companion, pair the app and try your first message.">Instala el rol companion, empareja la app y envía tu primer mensaje.</span>
+					<span class="launch-guide-arrow" aria-hidden="true">→</span>
+				</a>
+				<a href="docs/repetidor-solar.html">
+					<span class="launch-guide-title" data-en="Repeater">Repetidor</span>
+					<span class="launch-guide-desc" data-en="Set up relay policies and check the node before deploying it.">Ajusta el reenvío y comprueba que el nodo funciona antes de desplegarlo.</span>
+					<span class="launch-guide-arrow" aria-hidden="true">→</span>
+				</a>
+			</div>
+		</section>
+		<section class="container launch-section launch-columns" aria-labelledby="hardware-title">
+			<h2 id="hardware-title" data-en="Tested boards">Placas probadas</h2>
+			<div class="launch-hardware">
+				<p data-en="GAT562, Heltec V3, Heltec V4, Heltec T114, ThinkNode M1, ProMicro and SenseCAP T1000-E have run ZephtaCore on the Catalonia network preset.">GAT562, Heltec V3, Heltec V4, Heltec T114, ThinkNode M1, ProMicro y SenseCAP T1000-E han ejecutado ZephtaCore con el preset de la red de Cataluña.</p>
+				<a class="launch-link" href="docs/guia-inicio.html#compatibilidad" data-en="Check boards and known limits →">Consultar placas y limitaciones →</a>
+			</div>
+		</section>
+	</main>
+	<footer class="container site-footer-links" data-site-footer></footer>
+</body>
+</html>
