@@ -1148,10 +1148,11 @@ void RoomServerMesh::loop() {
 
 /* ---- ZEPHCORE: methods upstream does not have ---- */
 
-void RoomServerMesh::savePrefs() {
+bool RoomServerMesh::savePrefs() {  // ZTC
   if (_store) {
-    _store->savePrefs(_prefs);
+    return _store->savePrefs(_prefs);
   }
+  return true;
 }
 
 void RoomServerMesh::freezeRadioParams(float freq, float bw, uint8_t sf, uint8_t cr) {
@@ -1178,8 +1179,8 @@ bool RoomServerMesh::configSideDetectors(const uint8_t* sfs, uint8_t num) {
 }
 
 /* A room server keeps no neighbour table (it is not a repeater). */
-void RoomServerMesh::formatNeighborsReply(char* reply) {
-  strcpy(reply, "not supported");
+void RoomServerMesh::formatNeighborsReply(char* reply, size_t cap) {
+  snprintf(reply, cap, "not supported");
 }
 
 uint32_t RoomServerMesh::getDutyCycleTimeoutRestarts() const {

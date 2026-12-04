@@ -202,7 +202,7 @@ public:
     return &_prefs;
   }
 
-  void savePrefs() override;  // ZEPHCORE: through RepeaterDataStore
+  bool savePrefs() override;  // ZEPHCORE: through RepeaterDataStore (ZTC: bool)
 
   void sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint32_t delay_millis, uint8_t path_hash_size);
 
@@ -221,7 +221,7 @@ public:
   void setTxPower(int8_t power_dbm) override;
   bool setRxBoostedGain(bool enable) override;
 
-  void formatNeighborsReply(char *reply) override;  // ZEPHCORE: defined in the .cpp
+  void formatNeighborsReply(char *reply, size_t cap) override;  // ZEPHCORE: defined in the .cpp (ZTC: cap)
   void formatStatsReply(char *reply) override;
   void formatRadioStatsReply(char *reply) override;
   void formatPacketStatsReply(char *reply) override;

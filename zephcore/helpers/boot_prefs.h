@@ -12,6 +12,8 @@
 
 #include <zephyr/logging/log.h>
 #include <helpers/NodePrefs.h>
+#include <helpers/ui/ui_task.h>  /* ZTC */
+#include "buzzer_gate.h"         /* ZTC */
 #include "led_gate.h"
 #include "ZephyrGPSManager.h"
 
@@ -28,6 +30,17 @@ static inline void apply_boot_prefs(const NodePrefs *p, bool gps_time_sync)
 	zephcore_leds_set_hb_mode(p->leds_hb_mode);
 	zephcore_led_set_brightness_pct(p->led_brightness);
 	LOG_INF("LEDs: %s (from prefs)", leds_off ? "disabled" : "enabled");
+
+	/* ZTC: restore persisted buzzer notification mode into gate and UI. */
+#if IS_ENABLED(CONFIG_ZEPHCORE_UI_BUZZER)
+	{
+		uint8_t bmode = zephcore_buzzer_mode_from_prefs(p->buzzer_quiet);
+
+		zephcore_buzzer_set_mode(bmode, false);
+		ui_set_buzzer_mode(bmode);
+		LOG_INF("buzzer: mode=%u (from prefs)", bmode);
+	}
+#endif
 
 	if (gps_time_sync && gps_is_available()) {
 #ifdef CONFIG_ZEPHCORE_GPS_GUARD

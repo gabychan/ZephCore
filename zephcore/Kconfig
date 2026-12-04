@@ -317,7 +317,7 @@ config ZEPHCORE_GUEST_PASSWORD
 config ZEPHCORE_MAX_UNSYNCED_POSTS
 	int "Room server: max buffered posts"
 	default 32
-	depends on ZEPHCORE_ROLE_ROOM_SERVER
+	depends on ZEPHCORE_ROLE_ROOM_SERVER || ZEPHCORE_REPEATER_ROOM  # ZTC: virtual room
 	help
 	  Size of the room server's circular post buffer.  When full, the
 	  oldest unsynced post is overwritten.  Matches upstream MeshCore (32).

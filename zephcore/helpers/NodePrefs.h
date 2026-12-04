@@ -11,6 +11,13 @@
 #include <stdint.h>
 #include <string.h>
 #include "LoRaConfig.h"
+/* ZTC: fork subsystem prefs structs */
+#include "PingBot.h"
+#include "McFirewall.h"
+#include "VirtualRoom.h"
+#ifdef CONFIG_ZEPHTACORE_MESHTASTIC
+#include "meshtastic/MtConfig.h"
+#endif
 
 /* LEDS_RADIO_* / LEDS_HB_* mode values for the leds_radio_mode and leds_hb_mode
  * fields below.  They live in led_gate.h because the heartbeat consumers are C
@@ -255,6 +262,15 @@ struct NodePrefs {
 	char wifi_ssid[33];
 	char wifi_pwd[64];
 	uint8_t wifi_enabled;           // 1 = join wifi_ssid when set (upstream default)
+	/* ZTC: fork prefs — kept at tail so upstream struct offsets stay pinned */
+	ping::Prefs ping;               // ping bot; prefs.json zc{} ping_*
+	fw::Prefs fw;                   // MeshCore receive limits (repeater); prefs.json zc{} fw_*
+	fw::Prefs mtfw;                 // the same for Meshtastic (repeater); prefs.json zc{} mfw_*
+	vroom::Config vroom;            // virtual room server in repeater; prefs.json z_room{}
+#ifdef CONFIG_ZEPHTACORE_MESHTASTIC
+	/* The Meshtastic side of Zephtacore; prefs.json mt{} (ADR 0013). */
+	mt::RepeaterPrefs mt;
+#endif
 };
 
 /* Range guards for prefs that came off flash: a blob can be intact and
@@ -271,6 +287,30 @@ static inline T sanePrefFloat(T v, T lo, T hi, T fallback) {
 	if (v != v || v < lo || v > hi) return fallback;
 	return v;
 }
+
+/* ZTC: ADR 0017 auto-shutdown range & wake ceiling */
+#define AUTO_SHUTDOWN_MIN_MV         2900
+#define AUTO_SHUTDOWN_MAX_MV         4200
+#define AUTO_SHUTDOWN_WAKE_MARGIN_MV 300
+#if defined(CONFIG_ZEPHCORE_BATTERY_WAKE)
+#include <zephyr/devicetree.h>
+#define AUTO_SHUTDOWN_CEILING_MV \
+	(DT_PROP(DT_PATH(zephyr_user), battery_wake_mv) - AUTO_SHUTDOWN_WAKE_MARGIN_MV)
+#else
+#define AUTO_SHUTDOWN_CEILING_MV AUTO_SHUTDOWN_MAX_MV
+#endif
+
+static constexpr bool auto_shutdown_mv_valid(uint16_t mv, uint16_t ceiling_mv) {
+	return mv == 0 || (mv >= AUTO_SHUTDOWN_MIN_MV && mv <= ceiling_mv);
+}
+
+/* The boot default: a companion takes the Kconfig threshold, every other role
+ * starts with auto-shutdown off. */
+#if defined(CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS) && defined(CONFIG_ZEPHCORE_ROLE_COMPANION)
+#define AUTO_SHUTDOWN_DEFAULT_MV CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS
+#else
+#define AUTO_SHUTDOWN_DEFAULT_MV 0
+#endif
 
 /* Largest airtime factor a setter or the loader accepts (10 % duty cycle). */
 #define ZC_AIRTIME_FACTOR_MAX 9.0f
@@ -441,15 +481,14 @@ static inline void sanitizeNodePrefs(NodePrefs* p) {
 	/* 0 = board/Kconfig default on both, else the range the UI offers. */
 	if (p->display_brightness != 0) p->display_brightness = clampPref<uint8_t>(p->display_brightness, 10, 100);
 	if (p->screen_off_secs != 0) p->screen_off_secs = clampPref<uint16_t>(p->screen_off_secs, 5, 300);
-	/* 0 = off.  Outside the cell range it either never fires or powers the
-	 * node off the moment it boots — the one that looks like a dead device. */
-	if (p->auto_shutdown_mv != 0 &&
-	    (p->auto_shutdown_mv < 2900 || p->auto_shutdown_mv > 4200)) {
-#ifdef CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS
-		p->auto_shutdown_mv = CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS;
-#else
-		p->auto_shutdown_mv = 0;
+	/* ZTC: sanitize fork sub-structs and wake-capped auto_shutdown_mv */
+	ping::sanitize(p->ping);
+	vroom::sanitize(p->vroom);
+#ifdef CONFIG_ZEPHTACORE_MESHTASTIC
+	mt::sanitize(p->mt);
 #endif
+	if (!auto_shutdown_mv_valid(p->auto_shutdown_mv, AUTO_SHUTDOWN_CEILING_MV)) {
+		p->auto_shutdown_mv = AUTO_SHUTDOWN_DEFAULT_MV;
 	}
 }
 
@@ -525,12 +564,26 @@ static inline void initNodePrefs(NodePrefs* prefs) {
 	prefs->v_contact_enabled = 1;     // Default ON — v-contact loopback admin chat (companion)
 	prefs->v_battery_alert_mv = 0xFFFF; // Sentinel: derive from board auto-shutdown threshold
 	prefs->wifi_enabled = 1;          // as upstream: WiFi still stays off until an SSID is set
-	/* Companion-only default, set here so every caller of initNodePrefs() sees
-	 * it. 0 means disabled and is a legal stored value. */
-#ifdef CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS
-	prefs->auto_shutdown_mv = CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS;
-	prefs->auto_shutdown_set = 1;
+	prefs->meshtimesync = 1;          // ZTC: default ON — mesh time-sync clock correction
+	/* ZTC: fork defaults (ping, virtual room, Meshtastic, role-scoped auto_shutdown) */
+	ping::setDefaults(prefs->ping);
+	vroom::init(prefs->vroom);
+#ifdef CONFIG_ZEPHTACORE_MESHTASTIC
+#ifdef CONFIG_ZEPHTACORE_MT_HOP_LIMIT
+	const uint8_t mt_hops = CONFIG_ZEPHTACORE_MT_HOP_LIMIT;
 #else
-	prefs->auto_shutdown_mv = 0;
+	const uint8_t mt_hops = 3;
+#endif
+#ifdef CONFIG_ZEPHCORE_ROLE_COMPANION
+	mt::setDefaults(prefs->mt, mt_hops, mt::RELAY_OFF, mt::ROLE_CLIENT_MUTE);
+#else
+	mt::setDefaults(prefs->mt, mt_hops, mt::RELAY_ESSENTIAL, mt::ROLE_CLIENT_BASE);
+#endif
+#endif
+	/* Set here so every caller of initNodePrefs() sees it. 0 means disabled and
+	 * is a legal stored value. */
+	prefs->auto_shutdown_mv = AUTO_SHUTDOWN_DEFAULT_MV;
+#ifdef CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS
+	prefs->auto_shutdown_set = 1;
 #endif
 }

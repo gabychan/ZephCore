@@ -1337,7 +1337,7 @@ bool RepeaterMesh::configSideDetectors(const uint8_t* sfs, uint8_t num) {
 #endif
 
 // ZEPHCORE: ours. No <algorithm>; insertion sort.
-void RepeaterMesh::formatNeighborsReply(char* reply) {
+void RepeaterMesh::formatNeighborsReply(char* reply, size_t cap) {
   char* dp = reply;
 
 #if MAX_NEIGHBOURS > 0
@@ -1357,15 +1357,25 @@ void RepeaterMesh::formatNeighborsReply(char* reply) {
   for (int i = 0; i < neighbours_count && dp - reply < 134; i++) {
     NeighbourInfo* neighbour = sorted_neighbours[i];
 
-    if (i > 0) *dp++ = '\n';
+    /* ZTC: a remote reply buffer is not 134 long: bound the line by what is left. */
+    size_t room = cap - (size_t)(dp - reply);
+    size_t sep = (i > 0) ? 1 : 0;
+    if (room < sep + 2) break;  // separator, one char, terminator
+
+    if (sep) *dp++ = '\n';
 
     char hex[10];
     mesh::Utils::toHex(hex, neighbour->id.pub_key, 4);
 
     uint32_t secs_ago = getRTCClock()->getCurrentTime() - neighbour->heard_timestamp;
-    sprintf(dp, "%s:%u:%d", hex, secs_ago, neighbour->snr);
-    while (*dp) dp++;
-    if (_tag_neighbour_side) {  // ZEPHCORE: forwarder role
+    int n = snprintf(dp, room - sep, "%s:%u:%d", hex, secs_ago, neighbour->snr);
+    if (n < 0) break;
+    if ((size_t)n >= room - sep) {
+      dp += (room - sep) - 1;
+      break;
+    }
+    dp += n;
+    if (_tag_neighbour_side && (size_t)(cap - (size_t)(dp - reply)) >= 3) {  // ZEPHCORE: forwarder role
       *dp++ = ':';
       *dp++ = (char)('a' + neighbour->side);
       *dp = 0;
@@ -1374,10 +1384,10 @@ void RepeaterMesh::formatNeighborsReply(char* reply) {
 #endif
 
   if (dp == reply) {
-    strcpy(dp, "-none-");
-    dp += 6;
+    snprintf(reply, cap, "-none-");
+  } else {
+    *dp = 0;
   }
-  *dp = 0;
 }
 
 // ZEPHCORE: ours. NeighbourInfo::clear().
@@ -1619,10 +1629,11 @@ void RepeaterMesh::loop() {
 
 /* ---- ZEPHCORE: methods upstream does not have ---- */
 
-void RepeaterMesh::savePrefs() {
+bool RepeaterMesh::savePrefs() {  // ZTC
   if (_store) {
-    _store->savePrefs(_prefs);
+    return _store->savePrefs(_prefs);
   }
+  return true;
 }
 
 void RepeaterMesh::freezeRadioParams(float freq, float bw, uint8_t sf, uint8_t cr) {

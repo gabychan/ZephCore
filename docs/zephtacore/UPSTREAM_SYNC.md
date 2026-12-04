@@ -40,7 +40,7 @@ Every upstream-owned file modified by ZephtaCore must be listed here with its ju
 | `docs/adr/README.md` | 1-line link to `ztc/README.md` | `docs/adr/ztc/README.md` |
 | `zephcore/CMakeLists.txt` | `include(zephtacore.cmake)` | `zephcore/zephtacore.cmake` |
 | `zephcore/zephtacore.cmake` | Compiles `cli_parse.cpp` and `helpers/meshtastic/*.cpp` under `ZEPHTACORE_MESHTASTIC` | Fork sidecar CMake |
-| `zephcore/Kconfig` | `rsource "Kconfig.zephtacore"` | `zephcore/Kconfig.zephtacore` |
+| `zephcore/Kconfig` | `rsource "Kconfig.zephtacore"` & `ZEPHCORE_MAX_UNSYNCED_POSTS` virtual room dep | `zephcore/Kconfig.zephtacore` |
 | `tests/CMakeLists.txt` | `include(CMakeLists.ztc.cmake)` | `tests/CMakeLists.ztc.cmake` |
 | `zephcore/patches/zephyr/0003-lora-sx126x-native.patch` | Per-direction sync words & TX preamble in `sx126x.{h,c}` | `LoRaRadio.{h,cpp}` |
 | `zephcore/patches/zephyr-new/drivers/lora/native/common/lora_radio_zc.{h,c}` | `lora_radio_zc_abort_tx()` (`RADIO-1`) | Upstream PR candidate |
@@ -56,10 +56,16 @@ Every upstream-owned file modified by ZephtaCore must be listed here with its ju
 | `zephcore/include/mesh/Dispatcher.h` & `src/Dispatcher.cpp` | `sendForeign()`, `ForeignTail`, `onRecvForeign()`, `recontendForeign()`, `TxStall`, `3ec66041` wake guard, `ROLE-1`, `RADIO-4` | `TxStall.h`, `ForeignTail.h`, `Mesh` |
 | `zephcore/include/mesh/Mesh.h` & `src/Mesh.cpp` | `originFloodDelay()`, `relayForeign()`, `moveForeignWindow()`, secondary virtual identity hooks, `MESH-13` (`n < 63`) | `helpers/meshtastic/*`, `VirtualRoom.h` |
 | `zephcore/helpers/RegionMap.cpp` & `BaseChatMesh.cpp` | `MESH-4` (`MAX_REGION_ENTRIES`) & `MESH-9` (`_pendingLoopback`) bounds fixes | Upstream PR candidate |
+| `zephcore/helpers/MeshTimeSync.h` | `shiftWallStamp()` | Repeater/companion time shift |
+| `zephcore/helpers/NodePrefs.h` & `PrefsJson.cpp` | `ping`, `fw`, `mtfw`, `vroom`, `mt`, wake-capped `auto_shutdown_mv`, NaN-safe `saneRadio()` | `PrefsJson_ztc.h`, `AutoShutdownCli.h`, `MtConfig.h` |
+| `zephcore/helpers/CommonCLI.{h,cpp}` | `bool savePrefs()`, `replyIfUnsaved()`, `zcmd` help/dispatch hook, `lat`/`lon`/companion validation, `cli_parse` time check | `CommonCLI_ztc.cpp`, `ZCommand.h`, `cli_parse.*`, `cli_reply.h` |
+| `zephcore/helpers/ClientACL.{h,cpp}` & `boot_prefs.h` | Configurable ACL filename (`/room_acl`), boot buzzer gate restore | `VirtualRoom.h`, `RepeaterRoom.cpp` |
+| `zephcore/helpers/compat/ZephyrFS.{h,cpp}` | Atomic `.tmp` + `fs_sync` + `fs_rename` commit in `"w"` mode | Upstream PR candidate |
+| `zephcore/adapters/datastore/{IdentityFile.cpp,ZephyrFsFormat.*,ZephyrDataStore.*}` & `RepeaterDataStore.*` | Unreadable identity guard, `format_keep_settings()`, `MtKeyFile`, `RescueCopy`, room identity | `MtKeyFile.*`, `RescueCopy.*`, `RescuePolicy.h` |
 | `zephcore/helpers/oled_power.c` | `DT_HAS_COMPAT_STATUS_OKAY` + `I2C_DT_SPEC_GET` | Upstream PR candidate |
-| `zephcore/adapters/board/zephyr_poweroff.{c,h}` | `zephcore_power_off_low_battery()` & `ZEPHCORE_BATTERY_WAKE` LPCOMP prep | `PowerPolicy.cpp` (ADR 0017) |
+| `zephcore/adapters/board/zephyr_poweroff.{c,h}` & `app/PowerPolicy.{h,cpp}` | `zephcore_power_off_low_battery()`, `ZEPHCORE_BATTERY_WAKE` LPCOMP prep, `msUntilNextCheck()`, `AutoShutdownCli` | `AutoShutdownCli.h` (ADR 0017) |
 
-*(Updated as CLI, prefs, and role seams are wired in `sync/1.18.3`.)*
+*(Updated as role implementations, UI, and tests are wired in `sync/1.18.3`.)*
 
 ---
 
@@ -77,5 +83,6 @@ Generic improvements currently carried in ZephtaCore that do not depend on Mesht
    - `txStartRefusal()` (`RADIO-4`) so driver errors do not increment LBT starvation / relax adaptive CAD.
    - `bool recalibrate()` (`RADIO-6`) returning whether calibration actually ran so deferred recalibrations do not advance the temperature stamp.
    - Remove duplicate `_last_rssi`/`_last_snr` write in `LoRaRadio::rxCallbackStatic()` (`RADIO-8`: single writer in `recvRaw()`).
-5. **`CommonCLI` `savePrefs()` error propagation (`a40d9d61`):** `bool savePrefs()` + `replyIfUnsaved()` so failed flash writes do not report `OK`.
-6. **Future generic feature candidates:** Byte-sized companion offline queue (ADR 0030), 510 contacts + PSRAM secret cache, pinned RX duty-cycle window unit tests (`1093b50e`), low-battery LPCOMP auto-shutdown/wake (ADR 0017).
+5. **`CommonCLI` `savePrefs()` error propagation + NaN-safe `saneRadio()` + boot buzzer restore (`a40d9d61`):** `bool savePrefs()` + `replyIfUnsaved()` so failed flash writes do not report `OK`, NaN-safe `freq` range check in `PrefsJson::saneRadio()`, and restoring `buzzer_quiet` in `boot_prefs.h`.
+6. **Storage safety fixes (`ZephyrFS`, `IdentityFile`):** Atomic `.tmp` + `fs_sync` + `fs_rename` commit in `ZephyrFS::open(..., "w")` and unreadable-file guards in `IdentityFile.cpp`.
+7. **Future generic feature candidates:** Byte-sized companion offline queue (ADR 0030), 510 contacts + PSRAM secret cache, pinned RX duty-cycle window unit tests (`1093b50e`), low-battery LPCOMP auto-shutdown/wake (ADR 0017), `RescueCopy` (ADR 0021).

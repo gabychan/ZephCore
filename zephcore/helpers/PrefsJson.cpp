@@ -4,6 +4,7 @@
  */
 
 #include "PrefsJson.h"
+#include "PrefsJson_ztc.h"  /* ZTC */
 
 namespace {
 
@@ -80,6 +81,7 @@ protected:
 		def("in_rot", _p->input_rotate);
 		def("pwr_sav_set", _p->powersaving_set);
 		def("gps_stby", _p->gps_standby_max);
+		ZTC_COMMON_JSON_FIELDS(def, _p);  /* ZTC */
 	}
 
 public:
@@ -166,6 +168,9 @@ class CompanionJson : public ConfigSerializer {
 	CompJson _comp;
 	WifiJson _wifi;
 	ZcCompanionJson _zc;
+#ifdef CONFIG_ZEPHTACORE_MESHTASTIC
+	MtJson _mt;  /* ZTC */
+#endif
 
 protected:
 	void structure() override
@@ -179,11 +184,17 @@ protected:
 		def("comp", _comp);
 		def("wifi", _wifi);
 		def("zc", _zc);
+#ifdef CONFIG_ZEPHTACORE_MESHTASTIC
+		def("mt", _mt);  /* ZTC */
+#endif
 	}
 
 public:
 	explicit CompanionJson(NodePrefs *p)
 		: _p(p), _radio(p), _gps(p), _comp(p), _wifi(p), _zc(p)
+#ifdef CONFIG_ZEPHTACORE_MESHTASTIC
+		, _mt(p)  /* ZTC */
+#endif
 	{
 		/* upstream: repeat.disable; ours: client_repeat (1 = forward) */
 		_repeat.disable = p->client_repeat ? 0 : 1;
@@ -252,6 +263,8 @@ protected:
 		def("disc_ts", _p->discovery_mod_timestamp);
 		def("gps_set", _p->gps_enabled_set);
 		def("twin", _p->twin_guard);
+		def("buzz_q", _p->buzzer_quiet);          /* ZTC */
+		def("auto_off_mv", _p->auto_shutdown_mv); /* ZTC */
 	}
 
 public:
@@ -264,8 +277,12 @@ class ServerJson : public ConfigSerializer {
 	GpsJson _gps;
 	RepeatJson _repeat;
 	RoomJson _room;
+	VRoomJson _vroom;  /* ZTC */
 	PowerJson _power;
 	ZcServerJson _zc;
+#ifdef CONFIG_ZEPHTACORE_MESHTASTIC
+	MtJson _mt;        /* ZTC */
+#endif
 
 protected:
 	void structure() override
@@ -282,13 +299,21 @@ protected:
 		def("gps", _gps);
 		def("repeat", _repeat);
 		def("room", _room);
+		def("z_room", _vroom);  /* ZTC */
 		def("power", _power);
 		def("zc", _zc);
+#ifdef CONFIG_ZEPHTACORE_MESHTASTIC
+		def("mt", _mt);         /* ZTC */
+#endif
 	}
 
 public:
 	explicit ServerJson(NodePrefs *p)
-		: _p(p), _radio(p), _gps(p), _repeat(p), _room(p), _power(p), _zc(p) {}
+		: _p(p), _radio(p), _gps(p), _repeat(p), _room(p), _vroom(p), _power(p), _zc(p)
+#ifdef CONFIG_ZEPHTACORE_MESHTASTIC
+		, _mt(p)
+#endif
+	{}
 
 	bool save(Stream &s) { return saveSerial(s); }
 	bool load(Stream &s) { return loadSerial(s); }
@@ -296,9 +321,10 @@ public:
 
 void saneRadio(NodePrefs &p)
 {
-	if (p.freq < ZC_RADIO_FREQ_MIN_MHZ || p.freq > ZC_RADIO_FREQ_MAX_MHZ ||
+	/* ZTC: "not inside" catches NaN (every comparison against NaN is false). */
+	if (!(p.freq >= ZC_RADIO_FREQ_MIN_MHZ && p.freq <= ZC_RADIO_FREQ_MAX_MHZ) ||
 	    p.sf < 5 || p.sf > 12 ||
-	    p.bw < ZC_RADIO_BW_MIN_KHZ || p.bw > ZC_RADIO_BW_MAX_KHZ) {
+	    !zcRadioBwValid(p.bw)) {
 		p.freq = mesh::LoRaConfig::FREQ_MHZ;
 		p.bw = mesh::LoRaConfig::BANDWIDTH_KHZ;
 		p.sf = mesh::LoRaConfig::SPREADING_FACTOR;

@@ -125,9 +125,16 @@ bool zephcore_fs_mount_ext(void)
 #endif
 }
 
-bool zephcore_fs_format_all(bool *out_ext_mounted)
+void zephcore_fs_erase_settings(void)  /* ZTC */
 {
-	LOG_INF("zephcore_fs_format_all: starting...");
+#if PARTITION_EXISTS(storage_partition)
+	flatten(PARTITION_ID(storage_partition), "storage_partition");
+#endif
+}
+
+static bool format_storage(bool *out_ext_mounted, bool erase_settings)
+{
+	LOG_INF("format: starting...");
 
 	if (out_ext_mounted) {
 		*out_ext_mounted = false;
@@ -147,11 +154,11 @@ bool zephcore_fs_format_all(bool *out_ext_mounted)
 	flatten(PARTITION_ID(lfs_partition), "lfs_partition");
 #endif
 
-#if PARTITION_EXISTS(storage_partition)
-	/* BLE bonds (NVS).  A factory reset should clear them too; the caller
-	 * reboots so NVS and the BT stack re-init clean. */
-	flatten(PARTITION_ID(storage_partition), "storage_partition");
-#endif
+	if (erase_settings) {
+		/* BLE bonds or the rescue copy (NVS). A factory reset should
+		 * clear them too; the caller reboots so NVS + BT re-init clean. */
+		zephcore_fs_erase_settings();
+	}
 
 #if PARTITION_EXISTS(qspi_storage_partition)
 	/* A repeater never mounts /ext, so its flash is still uninitialised. */
@@ -182,4 +189,14 @@ bool zephcore_fs_format_all(bool *out_ext_mounted)
 #endif
 
 	return mounted;
+}
+
+bool zephcore_fs_format_all(bool *out_ext_mounted)
+{
+	return format_storage(out_ext_mounted, true);
+}
+
+bool zephcore_fs_format_keep_settings(bool *out_ext_mounted)  /* ZTC */
+{
+	return format_storage(out_ext_mounted, false);
 }

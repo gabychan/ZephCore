@@ -17,10 +17,17 @@
 
 #include <cstdint>
 #include <stddef.h>
+#include <zephyr/sys/util_macro.h>  /* ZTC */
 #include <mesh/Identity.h>
 #include <helpers/NodePrefs.h>
 #include <helpers/ClientACL.h>
 #include <helpers/RegionMap.h>
+#if IS_ENABLED(CONFIG_ZEPHTACORE_RESCUE_COPY)  /* ZTC */
+#include "../adapters/datastore/RescueCopy.h"
+#endif
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)   /* ZTC */
+#include "../adapters/datastore/MtKeyFile.h"
+#endif
 
 class RepeaterDataStore {
 public:
@@ -29,9 +36,19 @@ public:
 	/* Initialize filesystem and repeater directory */
 	bool begin();
 
+	/* ZTC: rescue copy of identity, prefs and regions (ADR 0021). */
+	void openRescueCopy();
+	bool formatForFirstBoot();
+	void syncRescueCopyAtBoot(uint32_t now);
+	void noteAdminCommand();
+	void followRescueCopy();
+	void formatRescueReply(char *reply, size_t cap);
+
 	/* Identity management */
 	bool loadIdentity(mesh::LocalIdentity& id);
 	bool saveIdentity(const mesh::LocalIdentity& id);
+	bool loadRoomIdentity(mesh::LocalIdentity& id);        /* ZTC */
+	bool saveRoomIdentity(const mesh::LocalIdentity& id);  /* ZTC */
 
 	/* Prefs management */
 	bool loadPrefs(NodePrefs& prefs);
@@ -47,6 +64,15 @@ public:
 
 	/* Factory reset - erase all repeater data */
 	bool formatFileSystem();
+
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)  /* ZTC: Meshtastic node public keys */
+	bool getMtKey(uint32_t node, uint8_t key[32]) { return _mtkeys.get(MTKEYS_PATH, node, key); }
+	MtKeyResult putMtKey(uint32_t node, const uint8_t key[32], uint32_t max_keys, MtKeyKeep keep,
+			     void *ctx, MtKeyEpoch epoch)
+	{
+		return _mtkeys.put(MTKEYS_PATH, node, key, max_keys, keep, ctx, epoch);
+	}
+#endif
 
 	/* True if this LittleFS volume already holds THIS role's data.  False
 	 * means the volume belongs to something else - a fresh chip, a companion,
@@ -65,4 +91,11 @@ private:
 	bool loadLegacyPrefs(const char* path, NodePrefs& prefs);
 	static constexpr const char* BASE_PATH = "/lfs/repeater";
 	ZephyrFS _fs{BASE_PATH};
+#if IS_ENABLED(CONFIG_ZEPHTACORE_RESCUE_COPY)  /* ZTC */
+	RescueCopy _rescue{BASE_PATH};
+#endif
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)   /* ZTC */
+	static constexpr const char* MTKEYS_PATH = "/lfs/repeater/mtkeys";
+	MtKeyFile<4> _mtkeys;
+#endif
 };

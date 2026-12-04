@@ -58,3 +58,34 @@ config ZEPHTACORE_MT_HOP_LIMIT
 	  community network uses.
 
 endmenu
+
+config ZEPHCORE_REPEATER_ROOM
+	bool "Enable virtual Room Server inside Repeater"
+	depends on ZEPHCORE_ROLE_REPEATER
+	default y if ZEPHTACORE_MESHTASTIC
+	default n
+	help
+	  Adds a secondary virtual Room Server identity (ADV_TYPE_ROOM) inside
+	  the Repeater role, sharing the radio, region map and admin password
+	  while retaining full repeater discovery, neighbors and routing.
+	  Controlled at runtime via "mc.room.enable on|off".
+
+config ZEPHTACORE_RESCUE_COPY
+	def_bool y
+	depends on SETTINGS_NVS && (ZEPHCORE_ROLE_REPEATER || ZEPHCORE_ROLE_ROOM_SERVER || ZEPHCORE_ROLE_FORWARDER)
+	help
+	  Zephtacore: a repeater or room server keeps a copy of its identity,
+	  preferences and regions in the settings NVS and puts back a file that
+	  is lost (ADR 0021).
+
+config ZEPHCORE_BATTERY_WAKE
+	bool
+	default y if DT_HAS_NORDIC_NRF_LPCOMP_ENABLED && ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS > 0
+	select COMPARATOR
+	select PM_DEVICE
+	help
+	  The board's LPCOMP (a `nordic,nrf-lpcomp` node on the battery divider)
+	  wakes the node from a low-battery power-off once the battery recovers
+	  above `battery-wake-mv` in `zephyr,user`, the lowest voltage measured
+	  to wake that board. Every role then runs auto-shutdown, with its
+	  threshold capped 300 mV below that voltage.

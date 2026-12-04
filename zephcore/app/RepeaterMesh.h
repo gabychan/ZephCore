@@ -312,7 +312,7 @@ public:
     return _prefs.advert_interval == 0 && _prefs.flood_advert_interval == 0;
   }
 
-  void savePrefs() override;  // ZEPHCORE: through RepeaterDataStore
+  bool savePrefs() override;  // ZEPHCORE: through RepeaterDataStore (ZTC: bool)
 
   void sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint32_t delay_millis, uint8_t path_hash_size);
 
@@ -329,7 +329,7 @@ public:
 
   void dumpLogFile() override;
   void setTxPower(int8_t power_dbm) override;
-  void formatNeighborsReply(char *reply) override;
+  void formatNeighborsReply(char *reply, size_t cap) override;  // ZTC: cap
   void removeNeighbor(const uint8_t* pubkey, int key_len) override;
   void formatStatsReply(char *reply) override;
   void formatRadioStatsReply(char *reply) override;

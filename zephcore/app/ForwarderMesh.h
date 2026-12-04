@@ -37,7 +37,7 @@ public:
 	void begin(RepeaterDataStore* store);
 
 	void handleCommand(uint32_t sender_timestamp, char* command, char* reply) override;
-	void savePrefs() override;
+	bool savePrefs() override;  /* ZTC */
 	const char* getRole() override { return "forwarder"; }
 
 	/* The other side hands over a packet it received; it goes out here. */

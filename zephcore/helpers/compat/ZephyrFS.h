@@ -8,20 +8,36 @@
 #pragma once
 
 #include "Stream.h"
+#include <string.h>  /* ZTC */
 #include <zephyr/fs/fs.h>
 
 class File : public Stream {
+public:
+	/* ZTC: longest path here: <root>/<name> (64) plus ".tmp". */
+	static constexpr size_t PATH_LEN = 68;
+
+private:
 	struct fs_file_t _file;
 	bool _open;
+	bool _ok = true;   /* ZTC: no short or failed write since the file was opened */
+	char _tmp[PATH_LEN] = {0};
+	char _target[PATH_LEN] = {0};
 
 public:
 	File() : _open(false) { fs_file_t_init(&_file); }
-	File(File &&other) : _file(other._file), _open(other._open) { other._open = false; }
+	File(File &&other) : _file(other._file), _open(other._open), _ok(other._ok)  /* ZTC */
+	{
+		memcpy(_tmp, other._tmp, sizeof(_tmp));
+		memcpy(_target, other._target, sizeof(_target));
+		other._open = false;
+		other._tmp[0] = '\0';
+	}
 	File(const File &) = delete;
 	File &operator=(const File &) = delete;
 	~File() { close(); }
 
 	bool openPath(const char *path, fs_mode_t flags);
+	bool openCommit(const char *tmp_path, const char *path);  /* ZTC */
 
 	explicit operator bool() const { return _open; }
 

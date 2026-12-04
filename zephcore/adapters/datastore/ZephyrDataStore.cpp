@@ -153,12 +153,23 @@ void ZephyrDataStore::migrateToExternalFS()
 		}
 	}
 
+	/* ZTC: migrate the Meshtastic node keys: mtKeysFile() follows /ext */
+	if (!zephcore_fs_exists(EXT_MTKEYS_FILE) && zephcore_fs_exists(INT_MTKEYS_FILE)) {
+		LOG_INF("Migrating mtkeys to QSPI");
+		if (copyFile(INT_MTKEYS_FILE, EXT_MTKEYS_FILE)) {
+			zephcore_fs_remove(INT_MTKEYS_FILE);
+		}
+	}
+
 	/* Clean up old files on internal if they exist on external */
 	if (zephcore_fs_exists(EXT_CONTACTS_FILE) && zephcore_fs_exists(INT_CONTACTS_FILE)) {
 		zephcore_fs_remove(INT_CONTACTS_FILE);
 	}
 	if (zephcore_fs_exists(EXT_CHANNELS_FILE) && zephcore_fs_exists(INT_CHANNELS_FILE)) {
 		zephcore_fs_remove(INT_CHANNELS_FILE);
+	}
+	if (zephcore_fs_exists(EXT_MTKEYS_FILE) && zephcore_fs_exists(INT_MTKEYS_FILE)) {  /* ZTC */
+		zephcore_fs_remove(INT_MTKEYS_FILE);
 	}
 	if (zephcore_fs_exists(EXT_ADV_BLOBS_FILE) && zephcore_fs_exists(INT_ADV_BLOBS_FILE)) {
 		zephcore_fs_remove(INT_ADV_BLOBS_FILE);
@@ -199,6 +210,7 @@ bool ZephyrDataStore::formatFileSystem()
 
 	lfs_mounted = mounted;
 	ext_lfs_mounted = ext_mounted;
+	_mtkeys.forget();  /* ZTC */
 
 	LOG_INF("formatFileSystem: mount() returned %d", mounted ? 1 : 0);
 	return mounted;
@@ -343,6 +355,12 @@ void ZephyrDataStore::loadPrefs(NodePrefs &prefs)
 	}
 	bool had_json = zephcore_fs_exists(PREFS_JSON_FILE);
 
+	/* ZTC: file is there but unusable: name what runs instead. */
+	if (had_json) {
+		LOG_ERR("%s does not parse - using %s", PREFS_JSON_FILE,
+			zephcore_fs_exists(PREFS_FILE) ? PREFS_FILE : "the defaults");
+	}
+
 	/* No usable prefs.json: the legacy binary file, read once and migrated.
 	 * It is kept, so firmware from before prefs.json still boots with the
 	 * settings as they were at the upgrade. */
@@ -356,7 +374,9 @@ void ZephyrDataStore::loadPrefs(NodePrefs &prefs)
 		 * revert) can trust flash without a "first run" special case. */
 		LOG_DBG("loadPrefs: no prefs file found, persisting defaults");
 	}
-	savePrefs(prefs);
+	if (!savePrefs(prefs)) {  /* ZTC */
+		LOG_ERR("loadPrefs: %s not written", PREFS_JSON_FILE);
+	}
 }
 
 bool ZephyrDataStore::loadLegacyPrefs(NodePrefs &prefs)
@@ -390,12 +410,16 @@ bool ZephyrDataStore::loadLegacyPrefs(NodePrefs &prefs)
 	return true;
 }
 
-void ZephyrDataStore::savePrefs(const NodePrefs &prefs)
+bool ZephyrDataStore::savePrefs(const NodePrefs &prefs)  /* ZTC */
 {
 	bool ok = zephcore_prefs_json_save(PREFS_JSON_FILE, prefs, companionPrefsToJson);
 
-	LOG_DBG("savePrefs: wrote %s, ok=%d, name='%.16s'", PREFS_JSON_FILE, ok ? 1 : 0,
-		prefs.node_name);
+	if (!ok) {
+		LOG_ERR("savePrefs: %s not written, name='%.16s'", PREFS_JSON_FILE,
+			prefs.node_name);
+	}
+	LOG_DBG("savePrefs: wrote %s, ok=%d", PREFS_JSON_FILE, ok ? 1 : 0);
+	return ok;
 }
 
 /* ── Contacts: contacts3 (152B records, Arduino-compatible) ────────── */
@@ -571,6 +595,24 @@ void ZephyrDataStore::saveContacts(DataStoreHost *host)
 		save_mode, written, path, written * CONTACT_DATA_SZ);
 }
 
+/* ── ZTC: Meshtastic node keys: mtkeys (36B records) ──────────────── */
+
+bool ZephyrDataStore::getMtKey(uint32_t node, uint8_t key[32])
+{
+	return _mtkeys.get(mtKeysFile(), node, key);
+}
+
+MtKeyResult ZephyrDataStore::putMtKey(uint32_t node, const uint8_t key[32], uint32_t max_keys,
+				      MtKeyKeep keep, void *ctx, MtKeyEpoch epoch)
+{
+	return _mtkeys.put(mtKeysFile(), node, key, max_keys, keep, ctx, epoch);
+}
+
+bool ZephyrDataStore::removeMtKey(uint32_t node)
+{
+	return _mtkeys.remove(mtKeysFile(), node);
+}
+
 /* ── Channels ──────────────────────────────────────────────────────── */
 
 void ZephyrDataStore::loadChannels(DataStoreHost *host)
@@ -645,6 +687,20 @@ void ZephyrDataStore::saveChannels(DataStoreHost *host)
 }
 
 /* ── Blobs ─────────────────────────────────────────────────────────── */
+
+/* ZTC: legacy mt_rev file before prefs.json kept mt.dr. */
+uint8_t ZephyrDataStore::loadLegacyMtDefaultsRev()
+{
+	uint8_t rev = 0;
+	size_t n = 0;
+
+	return (zephcore_fs_read_file(mtRevFile(), &rev, 1, &n) && n == 1) ? rev : 0;
+}
+
+void ZephyrDataStore::removeLegacyMtDefaultsRev()
+{
+	zephcore_fs_remove(mtRevFile());
+}
 
 uint8_t ZephyrDataStore::getBlobByKey(const uint8_t key[], int key_len, uint8_t dest_buf[])
 {

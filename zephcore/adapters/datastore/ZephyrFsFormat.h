@@ -28,6 +28,9 @@ extern "C" {
  * @return true if /lfs is mounted afterwards.
  */
 bool zephcore_fs_format_all(bool *out_ext_mounted);
+/* ZTC: RescueCopy format helpers (ADR 0021) */
+bool zephcore_fs_format_keep_settings(bool *out_ext_mounted);
+void zephcore_fs_erase_settings(void);
 
 /**
  * @brief Mount /ext (QSPI) on first use, initialising its deferred flash.

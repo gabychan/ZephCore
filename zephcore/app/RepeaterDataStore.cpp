@@ -46,6 +46,52 @@ bool RepeaterDataStore::begin() {
 
 const char* RepeaterDataStore::getBasePath() const { return BASE_PATH; }
 
+/* ZTC: rescue copy methods (ADR 0021). */
+void RepeaterDataStore::openRescueCopy() {
+#if IS_ENABLED(CONFIG_ZEPHTACORE_RESCUE_COPY)
+	_rescue.open();
+#endif
+}
+
+bool RepeaterDataStore::formatForFirstBoot() {
+#if IS_ENABLED(CONFIG_ZEPHTACORE_RESCUE_COPY)
+	bool mounted = zephcore_fs_format_keep_settings(nullptr);
+
+	_rescue.clearUnlessWorthKeeping();
+	return mounted;
+#else
+	return zephcore_fs_format_all(nullptr);
+#endif
+}
+
+void RepeaterDataStore::syncRescueCopyAtBoot(uint32_t now) {
+#if IS_ENABLED(CONFIG_ZEPHTACORE_RESCUE_COPY)
+	_rescue.atBoot(now);
+#else
+	ARG_UNUSED(now);
+#endif
+}
+
+void RepeaterDataStore::noteAdminCommand() {
+#if IS_ENABLED(CONFIG_ZEPHTACORE_RESCUE_COPY)
+	_rescue.noteCommand();
+#endif
+}
+
+void RepeaterDataStore::followRescueCopy() {
+#if IS_ENABLED(CONFIG_ZEPHTACORE_RESCUE_COPY)
+	_rescue.followIfDue();
+#endif
+}
+
+void RepeaterDataStore::formatRescueReply(char *reply, size_t cap) {
+#if IS_ENABLED(CONFIG_ZEPHTACORE_RESCUE_COPY)
+	_rescue.report(reply, cap);
+#else
+	snprintf(reply, cap, "Error: not available on this board");
+#endif
+}
+
 bool RepeaterDataStore::hasRoleData() const {
 	char path[64];
 
@@ -64,7 +110,14 @@ bool RepeaterDataStore::hasRoleData() const {
 bool RepeaterDataStore::loadIdentity(mesh::LocalIdentity& id) {
 	char path[48];
 	snprintf(path, sizeof(path), "%s/_main.id", BASE_PATH);
-	return zephcore_identity_load(path, id);
+	if (zephcore_identity_load(path, id)) return true;
+#if IS_ENABLED(CONFIG_ZEPHTACORE_RESCUE_COPY)  /* ZTC */
+	if (_rescue.readIdentity(id)) {
+		LOG_WRN("%s not restored - using the identity of the rescue copy", path);
+		return true;
+	}
+#endif
+	return false;
 }
 
 bool RepeaterDataStore::saveIdentity(const mesh::LocalIdentity& id) {
@@ -72,6 +125,20 @@ bool RepeaterDataStore::saveIdentity(const mesh::LocalIdentity& id) {
 
 	char path[48];
 	snprintf(path, sizeof(path), "%s/_main.id", BASE_PATH);
+	return zephcore_identity_save(path, id);
+}
+
+bool RepeaterDataStore::loadRoomIdentity(mesh::LocalIdentity& id) {  /* ZTC */
+	char path[48];
+	snprintf(path, sizeof(path), "%s/room.id", BASE_PATH);
+	return zephcore_identity_load(path, id);
+}
+
+bool RepeaterDataStore::saveRoomIdentity(const mesh::LocalIdentity& id) {  /* ZTC */
+	if (!_initialized) begin();
+
+	char path[48];
+	snprintf(path, sizeof(path), "%s/room.id", BASE_PATH);
 	return zephcore_identity_save(path, id);
 }
 
@@ -83,6 +150,12 @@ bool RepeaterDataStore::loadPrefs(NodePrefs& prefs) {
 		LOG_INF("Loaded prefs from %s", path);
 		return true;
 	}
+#if IS_ENABLED(CONFIG_ZEPHTACORE_RESCUE_COPY)  /* ZTC */
+	if (_rescue.readPrefs(prefs)) {
+		LOG_WRN("%s not restored - using the settings of the rescue copy", path);
+		return true;
+	}
+#endif
 	bool had_json = zephcore_fs_exists(path);
 
 	/* No usable prefs.json: the legacy binary file, read once and migrated.
@@ -93,6 +166,11 @@ bool RepeaterDataStore::loadPrefs(NodePrefs& prefs) {
 	 * (e.g. tempradio revert) can trust it without a "first run" case. */
 	char legacy[48];
 	snprintf(legacy, sizeof(legacy), "%s/prefs", BASE_PATH);
+	/* ZTC: file is there but unusable: name what runs instead. */
+	if (had_json) {
+		LOG_ERR("%s does not parse - using %s", path,
+			zephcore_fs_exists(legacy) ? legacy : "the defaults");
+	}
 	if (zephcore_fs_exists(legacy)) {
 		if (loadLegacyPrefs(legacy, prefs)) {
 			LOG_INF("loadPrefs: %s %s from %s", had_json ? "recovered" : "migrated",
@@ -101,7 +179,9 @@ bool RepeaterDataStore::loadPrefs(NodePrefs& prefs) {
 	} else {
 		LOG_DBG("No prefs file at %s, saving the role defaults", path);
 	}
-	savePrefs(prefs);
+	if (!savePrefs(prefs)) {  /* ZTC */
+		LOG_ERR("loadPrefs: %s not written", path);
+	}
 	return true;
 }
 
@@ -162,6 +242,7 @@ bool RepeaterDataStore::savePrefs(const NodePrefs& prefs) {
 	char path[48];
 	snprintf(path, sizeof(path), "%s/prefs.json", BASE_PATH);
 	if (!zephcore_prefs_json_save(path, prefs, serverPrefsToJson)) {
+		LOG_ERR("savePrefs: %s not written", path);  /* ZTC */
 		return false;
 	}
 	LOG_INF("Saved prefs to %s", path);
@@ -184,6 +265,7 @@ bool RepeaterDataStore::saveSidePrefs(const NodePrefs& prefs) {
 	char path[48];
 	snprintf(path, sizeof(path), "%s/prefs_b.json", BASE_PATH);
 	if (!zephcore_prefs_json_save(path, prefs, serverPrefsToJson)) {
+		LOG_ERR("savePrefs: %s not written", path);  /* ZTC */
 		return false;
 	}
 	LOG_INF("Saved prefs to %s", path);
@@ -199,7 +281,13 @@ bool RepeaterDataStore::formatFileSystem() {
 	 * nRF52840 the Adafruit core's filesystem overlaps the top of ours), and
 	 * it left /lfs/settings, stale companion files and all of /ext behind.
 	 * Shared with the companion so all four roles erase the same regions. */
+#if IS_ENABLED(CONFIG_ZEPHTACORE_RESCUE_COPY)  /* ZTC */
+	_rescue.stopWriting();
+#endif
 	bool mounted = zephcore_fs_format_all(nullptr);
+#if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)   /* ZTC */
+	_mtkeys.forget();
+#endif
 	if (!mounted) {
 		LOG_ERR("Factory reset: /lfs did not remount");
 		return false;
