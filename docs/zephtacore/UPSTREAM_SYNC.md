@@ -4,35 +4,52 @@ Repeatable procedure for integrating upstream `X.Y.Z-zephcore` releases into Zep
 
 ## 1. Sync Procedure
 
-1. **Freeze baseline references** before creating the sync branch:
-   - Record current `fork/dev` SHA and previous upstream tag.
-   - Run baseline host tests (`python3 tests/run.py run --sanitize` on Linux/WSL) and web tests (`node --test tests/web/*.test.*`).
-2. **Create an isolated worktree & branch** from `fork/dev` (or from `<tag>` during a clean rebuild):
+1. **Freeze references**: current `fork/dev` SHA, previous upstream tag, new tag (`git fetch origin --tags`).
+   Run the baseline host tests (`python3 tests/run.py run`; `--sanitize` on Linux) and web tests
+   (`node --test tests/web/*.test.*`).
+2. **Worktree and merge** (normal sync, ADR 0031 §1):
    ```sh
    git worktree add -b sync/X.Y.Z ../ZephCore-sync-X.Y.Z fork/dev
    cd ../ZephCore-sync-X.Y.Z
-   git merge X.Y.Z-zephcore   # Real 2-parent merge; NEVER use -s ours
+   git config rerere.enabled true
+   git merge X.Y.Z-zephcore          # real 2-parent merge; never -s ours
    bash "$HOME/zephyr-seed/setup-worktree.sh"
    ```
-3. **Resolve by layer (never blindly accept either side):**
-   - **Zephyr pin & radio patches:** Inspect upstream `west.yml`, `0003-lora-sx126x-native.patch`, `0021-lora-radio-hooks.patch`, and `lora_radio_zc.{c,h}`. Verify ESP32 `.config` (`MMU_PAGE_SIZE` / flash size) and SX126x/LR11xx/LR20xx sync-word + ADR 0018 rules.
-   - **Mesh & Dispatcher:** Verify new upstream LBT/filter features (such as `cad.ceiling` and `twin.guard`) do not break Meshtastic airtime accounting, foreign tails, or origin contention windows.
-   - **Prefs, CLI & Roles:** Verify `PrefsJson_ztc.cpp`, `CommonCLI_ztc.cpp`, 510 contacts, byte-sized offline queue, `#mt-` channels, virtual room, and rescue copy survive alongside new upstream prefs/CLI keys.
-   - **Version & release notes:** Bump `ZEPHCORE_FIRMWARE_VERSION` to `X.Y.Z-ztc.1` (ADR 0020) and add `releasenotes/RELEASE_NOTES_X.Y.Z-ztc.1.md`. Keep upstream `RELEASE_NOTES_X.Y.Z-zephcore.md`.
-4. **Double diff audit before merging back to `fork/dev`:**
-   - `git diff X.Y.Z-zephcore..HEAD --stat` → confirm only intentional ZephtaCore files and `// ZTC:` seams differ from upstream.
-   - `git diff <prev-fork-dev>..HEAD --stat` → confirm no fork feature or fix was accidentally dropped.
+   A rebuild from the tag is only for a broken merge base (ADR 0031 §2); it ends with the `commit-tree` merge there.
+3. **Resolve by layer** (never blindly accept either side). Re-justify each fork change in an upstream file against
+   the new release: if upstream now solves it, take upstream's and drop the fork copy.
+   - **Zephyr pin and radio patches:** `west.yml`, `0003-lora-sx126x-native.patch`, `0021-lora-radio-hooks.patch`,
+     `lora_radio_zc.{c,h}`, the LR drivers; sync words, TX preamble, ztc ADR 0018, `busy_when_contended`.
+   - **Mesh and Dispatcher:** new upstream LBT/filters (`cad.ceiling`, `twin.guard`, ...) against foreign frames:
+     they must not hold MeshCore for a Meshtastic window nor force Meshtastic frames out without CAD.
+   - **Prefs, CLI, roles:** `PrefsJson`, `CommonCLI` (+ `_ztc`), 510 contacts, byte-sized offline queue, `#mt-`
+     channels, rescue copy.
+   - **Room server:** diff `RoomServerMesh.cpp` previous→new release and carry the changes into the virtual room
+     (`RepeaterRoom.cpp`), which mirrors it by hand.
+   - **Kconfig renames:** grep new upstream confs for symbols the fork renamed (`ZEPHCORE_OFFLINE_QUEUE_SIZE` is now
+     `ZEPHCORE_OFFLINE_QUEUE_BYTES`); a conf that sets a removed symbol merges cleanly and fails the build.
+   - **Version:** `ZEPHCORE_FIRMWARE_VERSION` = `X.Y.Z-ztc.1` (ztc ADR 0020), `releasenotes/RELEASE_NOTES_X.Y.Z-ztc.1.md`;
+     keep upstream's `RELEASE_NOTES_X.Y.Z-zephcore.md`.
+4. **Line-level audit** (ADR 0031 §4):
+   ```sh
+   python3 zephcore/scripts/sync_audit.py --old-base <prev-tag> --old-fork fork/dev \
+       --new-base X.Y.Z-zephcore --new-fork HEAD
+   ```
+   It must report nothing outside `docs/zephtacore/sync-audit-allow.txt`. An entry goes there only with its reason
+   (upstream now does it, retired on purpose, moved); never to silence a loss.
 5. **Verification gate:**
-   - Linux/WSL: `python3 tests/run.py run --sanitize` (including all `UNIT-ZTC-*` contract tests).
-   - Web: `node --test tests/web/*.test.*` and `python3 zephcore/scripts/board_manifest.py check`.
-   - Clean `--pristine` builds (`--sysbuild` for ESP32): SX126x, LR1110, LR2021, ESP32-S3, ESP32-C6, one untouched control board, and compile-only `forwarder`.
-   - Bench hardware check: mixed MC/MT traffic + RX duty cycle on all 3 radio families, ESP32-C6/S3 boot + OTA + USB reboot, nRF52 BLE/power, and upgrade/rollback on a disposable state copy.
+   - Host tests (`python3 tests/run.py run`, plus `--sanitize` on Linux), web tests, `board_manifest.py check`.
+   - `--pristine` builds (`--sysbuild` for ESP32): SX126x, LR1110, LR2021, ESP32-S3, ESP32-C6, one untouched
+     control board, compile-only `forwarder`.
+   - Bench: mixed MC/MT traffic and RX duty cycle on the 3 radio families, ESP32 boot/OTA/USB reboot, nRF52 BLE/power,
+     upgrade and rollback on a disposable copy of the node state.
+6. **Land:** merge `sync/X.Y.Z` into `fork/dev` (fast-forward; for a rebuild, the `commit-tree` merge of ADR 0031 §2).
 
 ---
 
 ## 2. Live Seam Inventory (`// ZTC:` / `# ZTC:`)
 
-Every upstream-owned file modified by ZephtaCore must be listed here with its justification. Target: ≤ 20 files.
+Every upstream-owned file modified by ZephtaCore is listed here with its reason. Fewer is the direction (ADR 0031 §5); `git diff --diff-filter=M --name-only X.Y.Z-zephcore HEAD` is the ground truth.
 
 | File | Seam purpose | Sidecar / owner |
 |---|---|---|
@@ -73,6 +90,9 @@ Every upstream-owned file modified by ZephtaCore must be listed here with its ju
 | `zephcore/CMakeLists.txt`, `cmake/zephyr_patches.cmake`, `scripts/board_manifest.py`, `boards/*` | Firmware version `"1.18.3-ztc.1"` (ADR 0020), auto-enabled `wifi_companion_zephtacore` & `zephcore,companion-uart` confs, patch lock, `zephtacore` manifest variant, 510 contacts, LPCOMP battery-wake, I2C BMP388 guard | `boards/common/zephtacore*.conf`, `wifi_companion_*` |
 | `tests/CMakeLists.txt`, `tests/support/dispatcher_fixture.h` | Include `CMakeLists.ztc.cmake`; foreign-frame fixture hooks (all 7 modified upstream test suites split into `ztc_*_tests.cpp`; obsolete `test_flashsize_choice.py` dropped on Zephyr `add26c03`) | `tests/CMakeLists.ztc.cmake`, `tests/unit/ztc_*_tests.cpp`, standalone `tests/unit/*.cpp`, `tests/harness_tests/test_oled_gate.py` |
 | `build.sh`, `gen_provider_catalog.py`, `.github/workflows/{build,tests,pages}.yml` | Build failure exit, `published_variants` & SHA-256 catalog digests, `zephtacore` prerelease/Pages deploy, web & harness CI jobs alongside `forwarder` compile check | `custom_builder_web/`, `tests/web/`, `.github/workflows/pages.yml` |
+| `zephcore/app/ForwarderMesh.{h,cpp}` | `bool savePrefs()` to match the fork's `CommonCLICallbacks` | `CommonCLI.h` |
+| `README.md`, `SECURITY.md`, `LICENSE`, `.gitignore` | Fork identity, licence split (Apache-2.0 Zephyr code), ignores | `README.es.md`, `LICENSE-Apache-2.0.txt` |
+| `docs/{ARCHITECTURE,BUILDING,CLI_commands,DESIGN,PROVIDER_CATALOG}.md` | Pointers and CLI reference for behaviour the fork changes | `docs/zephtacore/` |
 
 *(Sidecars in `zephcore/app/`: `MtRelayPort.{h,cpp}`, `RepeaterMeshtastic.cpp`, `RepeaterRoom.cpp`, `CompanionMeshtastic.cpp`.)*
 
@@ -80,7 +100,7 @@ Every upstream-owned file modified by ZephtaCore must be listed here with its ju
 
 ## 3. Upstream PR Backlog (`liquidraver/ZephCore`)
 
-Generic improvements currently carried in ZephtaCore that do not depend on Meshtastic and should be upstreamed as small, independent PRs to shrink the fork's footprint (note: ADR 0018 `HEADER_ERR` rejection, `RADIO-5` LR20xx TCXO fallback, `RADIO-10`, and Zephyr `add26c03` `MMU_PAGE_SIZE=0x10000` are already resolved in `1.18.3-zephcore`):
+Generic improvements currently carried in ZephtaCore that do not depend on Meshtastic and should be upstreamed as small, independent PRs to shrink the fork's footprint (note: ztc ADR 0018 `HEADER_ERR` rejection, `RADIO-5` LR20xx TCXO fallback and Zephyr `add26c03` `MMU_PAGE_SIZE=0x10000` are already resolved in `1.18.3-zephcore`):
 
 1. **`oled_power.c` devicetree identification (`9d433583` / `ce1d9275`):** Use `DT_HAS_COMPAT_STATUS_OKAY` + `I2C_DT_SPEC_GET` instead of hardcoded `0x3D` on `i2c0`.
 2. **Bounds & pool hygiene fixes (`429894aa`):** `RegionMap::putRegion` overflow check regardless of `id == 0` (`MESH-4`), `Mesh::routeRecvPacket` 6-bit hop cap (`n < 63`, `MESH-13`), `BaseChatMesh::importContact` pending loopback overwrite guard (`MESH-9`), and `StaticPoolPacketManager::allocNew` recycled-slot clearing (`MESH-7`).
@@ -92,8 +112,10 @@ Generic improvements currently carried in ZephtaCore that do not depend on Mesht
    - `txStartRefusal()` (`RADIO-4`) so driver errors do not increment LBT starvation / relax adaptive CAD.
    - `bool recalibrate()` (`RADIO-6`) returning whether calibration actually ran so deferred recalibrations do not advance the temperature stamp.
    - Remove duplicate `_last_rssi`/`_last_snr` write in `LoRaRadio::rxCallbackStatic()` (`RADIO-8`: single writer in `recvRaw()`).
+   - `.busy_when_contended = true` in `lr11xx_lora.c` and `lr20xx_lora.c` (`RADIO-10`, `3e66ddb1`): a header can arrive while the IRQ work holds the lock and has not set `rx_packet_active` yet; SX126x already answers "receiving" there.
 5. **`CommonCLI` `savePrefs()` error propagation + NaN-safe `saneRadio()` + boot buzzer restore (`a40d9d61`):** `bool savePrefs()` + `replyIfUnsaved()` so failed flash writes do not report `OK`, NaN-safe `freq` range check in `PrefsJson::saneRadio()`, and restoring `buzzer_quiet` in `boot_prefs.h`.
-6. **Storage safety fixes (`ZephyrFS`, `IdentityFile`):** Atomic `.tmp` + `fs_sync` + `fs_rename` commit in `ZephyrFS::open(..., "w")` and unreadable-file guards in `IdentityFile.cpp`.
+6. **Storage safety fixes (`ZephyrFS`, `IdentityFile`, `ZephyrDataStore`):** Atomic `.tmp` + `fs_sync` + `fs_rename` commit in `ZephyrFS::open(..., "w")`, unreadable-file guards in `IdentityFile.cpp`, and the `MAX_ADVERT_PKT_LEN` bound on the length read from flash in `ZephyrDataStore::getBlobByKey()` (`97276ae1`).
+6b. **CLI input checks still missing in 1.18.3 (`a40d9d61`):** `clock sync` refuses `0xFFFFFFFF` (the `+ 1` wraps to 0 past the build-epoch floor); `sf`/`cr` range-checked before the `uint8_t` cast (`tempradio`, `set radio`); negative `advert.interval`/`flood.advert.interval` refused; `int.thresh` 0-255; a companion answers `Error: not supported on companion` to `password`, `guest.password` and the advert intervals it does not store; the unknown-key `get` reply bounded by `replyCap()`; `set radio` error text from `ZC_RADIO_BW_RANGE_STR`.
 7. **Server & uplink polish:**
    - `RoomServerMesh`: ACK and reply `"Error: room is read-only"` when a guest attempts to post so companion apps stop retrying (`c6e4958c` drops without ACK).
    - `RoomServerMesh::timeSyncTick()`: shift `posts[k].post_timestamp`, `client->extra.room.sync_since`, and `push_post_timestamp` on a forward time-sync step.

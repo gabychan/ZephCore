@@ -98,8 +98,16 @@ touch before writing code. Decisions are in `docs/adr/`.
 
 ## ZephtaCore fork rules
 
-Follow [ADR 0031](docs/adr/ztc/0031-upstream-sync-and-fork-seams.md) and [UPSTREAM_SYNC.md](docs/zephtacore/UPSTREAM_SYNC.md) before changing code or syncing upstream:
-- Keep edits inside upstream-owned files minimal, fenced with `// ZTC:` (`# ZTC:` in CMake/Kconfig), and recorded in the Seam Inventory; put fork logic in sidecar files (`*_ztc.*`, `zephcore/helpers/meshtastic/`).
-- Put fork ADRs in `docs/adr/ztc/`, fork docs in `docs/zephtacore/`, build/Kconfig additions in `zephcore/zephtacore.cmake` and `zephcore/Kconfig.zephtacore`, and fork host tests in `tests/unit/ztc_*_tests.cpp` via `tests/CMakeLists.ztc.cmake`.
-- Never delete upstream `releasenotes/RELEASE_NOTES_*-zephcore.md` and never run `git merge -s ours` against upstream.
-- Keep MeshCore behaviour faithful to upstream ZephCore; log generic non-Meshtastic fixes in the Upstream PR Backlog (`docs/zephtacore/UPSTREAM_SYNC.md`).
+Follow [ztc ADR 0031](docs/adr/ztc/0031-upstream-sync-and-fork-seams.md) and the runbook
+[UPSTREAM_SYNC.md](docs/zephtacore/UPSTREAM_SYNC.md) before changing code or syncing upstream:
+- An upstream release comes in by `git merge X.Y.Z-zephcore` on `sync/X.Y.Z` made from `fork/dev`. A rebuild from the
+  tag is only for a broken merge base and is closed with the `commit-tree` merge of ADR 0031 §2, never by force-push.
+- Never `git merge -s ours` (or anything that records upstream code the tree does not have) against upstream.
+- No sync lands until `zephcore/scripts/sync_audit.py` reports nothing outside `docs/zephtacore/sync-audit-allow.txt`;
+  `git diff --stat` does not see lines lost inside a file.
+- At each sync re-justify every fork change in an upstream file against the new release; take upstream's when it
+  solves the same problem.
+- Fork logic in fork files; edits in upstream files fenced `ZTC` and listed in the seam inventory; existing
+  `// ZEPHCORE:` fences stay. Fork ADRs in `docs/adr/ztc/` (cite "ztc ADR 00NN"), fork docs in `docs/zephtacore/`,
+  build/Kconfig in `zephtacore.cmake`/`Kconfig.zephtacore`, host tests `ZTC-*` in `tests/unit/ztc_*_tests.cpp`.
+- Keep MeshCore faithful to upstream ZephCore; list generic fixes in the upstream PR backlog of UPSTREAM_SYNC.md.
