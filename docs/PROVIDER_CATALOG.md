@@ -4,6 +4,17 @@ ZephCore firmware is published to the [Mesh America Device Configurator](https:/
 as a third-party provider catalog. Users pick a board in the app and flash ZephCore
 directly from the browser.
 
+## ZephtaCore GitHub Pages
+
+The beta installer reads the catalog packaged in its own Pages deployment. It receives the binaries from
+GitHub Releases. By default Pages uses the version declared in `zephcore/CMakeLists.txt` and deploys when
+that release exists. To deploy another published version, use the repository variable
+`PAGES_FIRMWARE_TAG` or the `firmware_tag` input for a manual deployment.
+
+When prerelease is enabled, pushes build the firmware for validation. After testing the candidate, run
+build firmware on `master` with `publish_release` to publish the prerelease. Rebuilds keep the prerelease
+binaries already published for that tag.
+
 ## What to send Mesh America
 
 ```
@@ -18,7 +29,9 @@ branch. Validate first at <https://apps.meshamerica.com/validate>.)
 
 `gen_provider_catalog.py` turns a release's firmware assets into `catalog.json`
 (the provider-spec schema: `version -> {notes, files:[{type,name,url}]}` with
-absolute HTTPS URLs). The `build firmware` workflow runs it in the
+absolute HTTPS URLs). Each file built into `--firmware-dir` also carries `sha256`, the hex SHA-256 of its
+bytes; the Zephtacore web flasher refuses a download that does not match it (and checks nothing when it is
+absent). It is not part of the provider spec. The `build firmware` workflow runs it in the
 `publish-catalog` job and force-pushes the firmware + catalog to the
 `firmware-dist` orphan branch on every `master` build.
 
@@ -58,6 +71,12 @@ Notes on the mapping:
   `companionBle` and `companionUsb` (same file). Native-Linux companions use a
   custom `companionTcp` role.
 - **Heltec T114** lists screen and "No screen" variants (subTitle) under one tile.
+- **Zephtacore** (the Meshtastic bridge, `boards/common/zephtacore.conf`) is a `zephtacore` release variant
+  in the board's `zephcore.yml` (`conf: ../../common/zephtacore.conf`, `subtitle: Zephtacore`), published for
+  the companion and the repeater under the same tile. Files are named `<stem>-<role>-zephtacore-<hash>.<ext>`;
+  the Zephtacore web flasher (`custom_builder_web/flasher.html`) downloads only these. Every published board of the
+  web builder carries it except `lilygo_tlora_c6`, `xiao_esp32c6` and `lora_e5_mini`, whose companion does not fit;
+  a board joins by adding the same variant, and CI says whether both roles fit.
 - **Native-Linux** boards (femtofox, rak6421) are `noflash` download-only tiles.
 - **nRF54L15** boards (ME25LS02) are `noflash` too, for a different reason: the SoC has no USB
   peripheral, so no bootloader exists and nothing the configurator can drive is possible. They
@@ -93,6 +112,9 @@ Notes on the mapping:
   is published too as the manual drag-and-drop fallback.
   - `erase` goes on the **firmware option**, never the device object — a device-level `erase` is an
     official-only field that providers get silently ignored + warned for (§4a).
+  - The option also carries `erase_sha256` (for the `.zip`) and `erase_uf2_sha256` (for the `.uf2`),
+    outside the spec like the rest of the extras. The formatter writes the whole flash, so the page
+    checks whichever format it downloads before writing anything.
   - ESP32 has no `erase` (the field is nRF52-only); `flash-wipe` already reinstalls cleanly.
   - Users can still factory-reset on-device without the flasher: the `erase` command over the USB
     serial CLI, the app's factory reset, or a reflash (ZephCore auto-formats on first boot when it

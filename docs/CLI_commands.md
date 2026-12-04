@@ -17,7 +17,8 @@ The text CLI of every ZephCore role. Commands are sent over USB serial (CDC-ACM)
 - `app/RepeaterUplink.cpp` — `get`/`set uplink.*` (ESP32 uplink builds only)
 - `app/RoomServerMesh.cpp` — room-server-specific commands (`room.post`)
 - `app/ForwarderMesh.cpp`, `helpers/ForwarderPolicy.cpp`, `helpers/ForwarderRules.cpp` — the forwarder's side routing and `fwd`
-- `src/main_companion.cpp`, `app/PowerPolicy.cpp`, `app/CompanionWifi.cpp` — companion-only commands (`v.*`, `autoshutdown`, `help`, `wifi.*`)
+- `src/main_companion.cpp`, `app/PowerPolicy.cpp` with `helpers/AutoShutdownCli.h`, `app/CompanionWifi.cpp` — companion-only commands (`v.*`, `autoshutdown`, `help`, `wifi.*`)
+- `helpers/ZCommand.h`, `helpers/CommonCLI_ztc.cpp` — ZephtaCore extension commands (`mt.*`, `mc.*`, `zc.*`)
 - `app/ObserverMesh.cpp` `handleCLI()`, `app/main_observer.cpp` — the observer's CLI and its `help` banner
 
 > **Commands are case-sensitive**, matching Arduino MeshCore. Nothing is lower-cased before matching.
@@ -87,6 +88,7 @@ Every clock set (these commands, GPS, the app, mesh time sync, SNTP) is also wri
 | Command | Description |
 |---------|-------------|
 | `password <new_password>` | Set the admin password (**max 15 characters**). An empty one is refused: a stored empty admin password matches no login, so admin is then only reachable through the ACL (`setperm`) or the serial console |
+| `get password` | *(ZephCore only)* Repeater and room server: `> <admin password>`, over USB or from an admin over the mesh (the reply stays in that app's chat history, as the one to `password` does). On the companion `Error: not supported on companion` |
 | `setperm <perms_hex> <pubkey_hex>` | *(ZephCore only)* Set ACL permissions for a node (app format: 2-char hex perms first). A small-order key (the all-zero key among them) is refused with `Err - invalid params` |
 | `setperm <pubkey_hex> <perms_dec>` | Set ACL permissions for a node (Arduino format: pubkey first, decimal perms) |
 | `get acl` | *(USB only)* List all ACL entries, as upstream: `ACL:` then one `<perms hex> <public key hex>` line per entry, printed straight to the console (the `  -> ` reply line is empty). Guest entries (permissions 0) are skipped. |
@@ -115,6 +117,7 @@ Regions control which flood packets the repeater forwards. The region tree is hi
 | Command | Description |
 |---------|-------------|
 | `region` | Export the current region map (indented text tree) |
+| `mc.regions [page]` | *(ZephCore only)* Repeater and room server: the map as `region` exports it, cut into replies of whole lines, `Regions 1/3` and then the lines. `region` answers at most 160 bytes and leaves out the lines that do not fit; this gives them all, over USB or the mesh. Without a page, page 1; a page past the last says `Regions: page 4 of 3` (a page that is not a plain number is page 0) |
 | `region load` | Enter interactive region load mode. Paste indented region lines; send a blank line to commit. Any unindented command (e.g. `reboot`) aborts the load without committing, and then runs |
 | `region save` | Save the current region map to persistent storage |
 | `region def <token> [...]` | Cursor-walk bulk region builder — define a hierarchy in one line (see below) |
@@ -148,10 +151,11 @@ Regions control which flood packets the repeater forwards. The region tree is hi
 | `log stop` | Disable packet logging |
 | `log erase` | Erase the log file |
 | `log` | *(USB only)* Dump the full log file to USB serial |
-| `erase` | *(USB only)* Factory reset: erase the entire LittleFS volume, the BLE-bond NVS, and external QSPI flash, then reboot |
+| `erase` | *(USB only)* Factory reset: erase the entire LittleFS volume, the settings NVS (BLE bonds, or a server's rescue copy), and external QSPI flash, then reboot |
 
 > **`erase` is a true factory reset.** It flattens `lfs_partition` (identity, prefs, ACL,
-> region map, logs), `storage_partition` (BLE bonds) and `qspi_storage_partition` where
+> region map, logs), `storage_partition` (BLE bonds, or the rescue copy of a repeater or room server, see
+> `zc.rescue`) and `qspi_storage_partition` where
 > present — not just the files under `/lfs/repeater/`. The node comes back with a new
 > identity and default prefs. Erasing the volume rather than unlinking files is what makes
 > it able to recover a volume another firmware has written into: on nRF52840 the Adafruit
@@ -235,6 +239,106 @@ Caveats: the `sys=` tally needs `CONFIG_ZEPHCORE_GPS_SAT_DIAG` (default on for r
 | `sensor set <key> <value>` | Set a custom sensor setting value |
 
 As upstream, the one setting is `gps` (`0`/`1`), listed only on a board with a GPS; `sensor set gps_interval <sec>` also works and sets the duty interval. Neither is saved — `gps on|off` and `set gps duty` are.
+
+---
+
+## Extension commands and help
+
+Start with `help`. It lists `mt/` for Meshtastic, `mc/` for MeshCore extensions and `zc/` for shared firmware commands. A slash marks a group. Follow a branch with `help mt`, then `help mt.fw`, then `help mt.fw.drop`. A key can have both its own usage and children, as `help mt.nodeinfo` shows. The build controls whether Meshtastic and virtual-room help appears.
+
+Run an extension setting without a value to read it, or add a value to change it. For example, `mt.role` reads the role and `mt.role router` changes it. On/off settings also accept `1` and `0`. Run actions directly, for example `mt.nodeinfo` to queue a NodeInfo now. Commands inherited from MeshCore keep their documented syntax.
+
+## Meshtastic (Zephtacore, `CONFIG_ZEPHTACORE_MESHTASTIC`)
+
+The repeater and the companion repeat Meshtastic floods on the radio they share with MeshCore, with the same settings and commands. They work from the serial console (and, on the repeater, as remote admin commands) and persist in `prefs.json` (`mt{}`). Differences: the repeater starts with `mt.relay essential` and the role `client_base`, the companion with `off` and `client_mute`; on the companion `mt.channel` lists its channels and the first channel carries NodeInfo. The companion uses `mt.channel.add` and `mt.channel.remove` to edit the list. The repeater sets its primary channel with `mt.channel <name>` and supports `mt.telemetry`; with `mt.enable off` it stops decoding Meshtastic frames, so the Meshtastic channels fall silent.
+
+| Command | Description |
+|---------|-------------|
+| `mt.enable` / `mt.enable on\|off\|1\|0` | Meshtastic side on or off (default on). Off: the receiver listens with MeshCore's sync word alone (Meshtastic frames are no longer heard), no frame is repeated as Meshtastic and the NodeInfo stops. On the companion, a message the app sends on a `#mt-` channel or to a Meshtastic contact is refused at once (`ERR_BAD_STATE`). |
+| `mt.role` / `mt.role <role>` | Role announced in our NodeInfo and its timing. Repeater: `client\|client_base\|router\|router_late\|repeater`, default `client_base`. Companion: `client_mute\|client`, default `client_mute`. `router` repeats in the first slots, before any client; `router_late` waits like a client and, when it hears another node send the same frame, goes after the whole client window. No role cancels a repeat when it hears another node send the same frame: after every frame heard, our copy draws its wait again in the window of its role. `client_base` tells other nodes this one is fixed, so they may keep hops for what it repeats (`mt.zerohop`). `client_mute` repeats nothing, whatever `mt.relay` says: a companion that should repeat is set to `client`. A node that was set up before this release keeps the role it stored. |
+| `mt.relay` / `mt.relay off\|essential\|all` | What is repeated (default `essential` on the repeater, `off` on the companion). `essential`: text, direct messages, their ACKs, NodeInfo and traceroute, which are always sent even if another node repeated them first, plus position, which is dropped if another node repeats it while ours waits. `all`: those, plus telemetry and the other ports, dropped the same way. |
+| `mt.relay.opaque` / `mt.relay.opaque on\|off\|1\|0` | Also repeat frames of channels this node holds no key for (default on), in `essential` and in `all`. What they carry is unknown (the port is inside the encrypted payload), so in `essential` they are repeated whatever they carry, telemetry and the other ports included, which `essential` does not repeat on a channel this node holds; they are dropped if another node repeats them while ours waits; direct messages between nodes count as essential and are always sent. |
+| `mt.channel` / `mt.channel <name> [default\|<base64 key>]` | *(repeater)* The primary channel the NodeInfo goes out on (default `SFNarrow`, default key). Name up to 11 characters; the key is 1 or 16 bytes in base64; the name alone keeps the key. The key is never printed. |
+| `mt.channel.add <name> [default\|<base64 key>]` | *(companion)* Adds a Meshtastic channel. The key is written as Meshtastic shows it: 1 byte (`AQ==` the default key, `Ag==` its variant 2) or 16 bytes in base64; without it, the default key. The app lists the channel as `#mt-<name>` in lower case, with its own secret. At most 8 channels; a name whose `#mt-` form is already in use is refused, and so is one the app has no free slot for. |
+| `mt.channel.remove <name>` | *(companion)* Removes the channel and its slot in the app. Deleting the channel in the app does the same, and renaming it to another `#mt-<name>` renames it here (lower case, same key). The app cannot create a `#mt-` channel: it gets an error, and the channel is added with `mt.channel.add`. |
+| `mt.channel` | *(companion)* The channels and their keys: `> SFNarrow=1 Test=2 Mine=key` (a number is a default key variant, `key` a key of your own; the key is never printed). |
+| `mt.hops` / `mt.hops <0-7>` | `hop_limit` of the frames this node originates (default `CONFIG_ZEPHTACORE_MT_HOP_LIMIT`). |
+| `mt.zerohop` / `mt.zerohop off\|auto` | Zero hop (default `off`). `auto`: a frame that a fixed neighbour repeated to us is repeated with the `hop_limit` it came with, so a chain of fixed nodes costs one hop. A fixed neighbour is a node heard directly in the last 72 h whose NodeInfo announces `router`, `router_late` or `client_base`, or a node on the list below. The first hop always counts, and so does a frame whose relay byte matches no neighbour, or two of them. Run `mt.zerohop` without arguments to see the mode and list: `> auto !a1b2c3d4`. Needs `mt.relay` on. `mt.stats` counts the frames whose hop was kept (`kept`). |
+| `mt.zerohop.add <node>` / `mt.zerohop.remove <node>` / `mt.zerohop.clear` | Nodes whose repeats keep their hops whatever role they announce, up to 8, by node number (`!a1b2c3d4` or `a1b2c3d4`). For a fixed neighbour whose NodeInfo this node cannot read (it holds no key for its channel) or that announces `client`. Only the last byte of the number travels in a frame, so any node that shares it is treated the same. |
+| `mt.nodeinfo` | Queues a broadcast on the primary channel (repeater) or first Meshtastic channel (companion). Works with the periodic interval disabled. Requires Meshtastic enabled and obeys the 60 s NodeInfo cooldown and the 40% channel-utilisation gate. |
+| `mt.nodeinfo.interval [seconds]` | Seconds between automatic NodeInfo broadcasts, `0` disables them, otherwise 600 to 604800 (default 43200). The first goes out 30 s after boot or after a change. One is skipped when a NodeInfo of ours went out in the last 30 minutes or the channel was busy 40 % of the last minute, as in Meshtastic's own firmware (ADR 0022). Our position, the one set by `set lat` / `set lon`, follows each NodeInfo while `advert.loc` is not `none` and the position is not 0,0. |
+| `mt.telemetry` / `mt.telemetry <seconds>` | Device metrics (battery level and voltage, channel utilisation, TX air utilisation, uptime) on the primary channel. `0` never, otherwise 60 to 86400 (default 0). Without a battery reading the level is 101, which Meshtastic shows as powered. Utilisations are the share of the time since the previous telemetry that the radio spent receiving and sending (the first one counts from boot), not Meshtastic's sliding windows. The first goes out 60 s after boot or after a change. |
+| `mt.trace <node>` / `mt.trace` | Traceroute to a Meshtastic node, as an official node starts one. The node is 8 hex digits (`!` optional), the last 4 of exactly one node heard in the last 2 h (`6ef5`), or, on a companion, a Meshtastic contact as the app writes a mention (`@[EA3JCD (MT)]`). It goes on the repeater's primary channel or the companion's first Meshtastic channel: `OK: trace sent to !c99a6ef5`. Another within 30 s of the last answers `Error: wait 12s`; after that it replaces the last. When the answer comes, the route goes to the console (the repeater's, the companion's USB text console) and to the companion's v-contact chat. `mt.trace` alone answers `> none`, `> !c99a6ef5 waiting 4s`, or the route out and back with the SNR each hop heard it at: `> !c99a6ef5 in 3s: me > !b2b2b2b2 6.2dB > !c99a6ef5 -3.5dB \| !c99a6ef5 > !b2b2b2b2 0.2dB > me 4.0dB` (`?` for a hop no node named, `?dB` for an SNR not known). Only the last traceroute is kept, in RAM; a route longer than the reply is cut. A remote admin reads the route with `mt.trace`. |
+| `mt.stats` | `heard` Meshtastic frames, `relayed` repeats queued, `opaque` frames of unknown channels, `dropped` frames discarded because no Meshtastic channel opened them and they are not shaped like MeshCore, `shed` repeats not queued because 8 were waiting already, the packet pool had no room or a frame over 184 bytes found no free tail slot (Meshtastic repeats go after every MeshCore packet, so its traffic cannot take the pool from MeshCore), `long` frames not repeated because they are longer than 184 bytes and the build has no tail slot for them (`CONFIG_ZEPHTACORE_FOREIGN_TAIL_SLOTS` is 0), `kept` repeats sent with their `hop_limit` unchanged (`mt.zerohop`). |
+
+### Neighbours
+
+`mc.neighbors [page] [recent]` and `mt.neighbors [page] [recent]` (`recientes` also works for `recent`; page and `recent` in any order; a page that is not a plain number of up to 4 digits is page 0, which answers "page 0 of N") list the nodes heard directly, one line each, best SNR first or, with `recent`, heard last first (the title then ends in `recent`: `(10) 1/3 recent`), 4 lines to a page so a page fits one radio reply; the title carries the number heard and the page (`1/3`). Without a page, page 1; a page past the last says `page 4 of 3`:
+
+```
+MeshCore neighbors (3) 1/1
+Montjuic RPT (10.3, 4m)
+Tibidabo RPT (-2.0, 45s)
+Gracia RPT (-5.5, 3h)
+```
+
+Each line is `name (SNR in dB, time since the last frame)`. MeshCore: repeaters whose zero-hop advert was heard; on the repeater it is the table `neighbors` already shows, named from the last advert the repeater heard of it (up to 10 bytes, the names the ping bot uses), else the first 4 bytes of the key in hex; on the companion the name from the contacts. Meshtastic: nodes whose frame arrived with no relay in between (`hop_start` set and equal to `hop_limit`), on a channel we hold or not; the name is the contact on the companion, else the short name of a NodeInfo heard, else `!<node number>`. 16 nodes are kept per protocol and a full table drops the one heard longest ago. Kept in RAM only: a reboot empties them. `-none-` when there are none; `not available` on the room server and, for `mt.neighbors`, in builds without Meshtastic.
+
+## Receive limits (*ZephCore only*, repeater)
+
+Drop rules and two limits on what the repeater accepts, MeshCore as `mc.fw.*` and, where built, Meshtastic as `mt.fw.*`, all off by default. A frame over a limit is neither processed nor repeated. The verdict of the last 32 frames is remembered, so a copy of a frame (another route, an echo) gets the same verdict and is not counted again. They persist in `prefs.json` (`zc{}`, keys `fw_*`); the counters are in RAM and a reboot empties them. `mt.fw.*` is below. The room server and the companion answer `Error: not available in this role`.
+
+| Command | Description |
+|---------|-------------|
+| `mc.fw.drop` / `mc.fw.drop <rule> on\|off\|1\|0` / `mc.fw.drop none` | Payload types of flood frames that are dropped. Rules: `advert`, `request` (request, response, anonymous request), `text`, `group` (group text and data), `ack` (ack, multipart), `path`, `trace`; control frames (neighbour discovery) are never dropped. `get` lists the rules on with the frames each dropped: `> advert 12 trace 0`, or `> none`. Direct frames are not covered. `advert` on stops the repeater learning neighbours from adverts. |
+| `mc.fw.gap` / `mc.fw.gap <0-255>` | Minutes between two adverts of one key that are kept; `0` no limit. A key's gap opens when an advert of it passes the signature check, so a forged advert cannot silence the real node. 48 keys are remembered; when the table is full the key written longest ago is forgotten, and its gap with it. A dropped advert does not refresh `neighbors`. |
+| `mc.fw.rate` / `mc.fw.rate <0-255>` | Flood frames a minute accepted from one neighbouring repeater, named by the last hash of the path; `0` no limit. A 1-byte path hash (`path.hash.mode` 0) is counted too, but every repeater whose key starts with that byte shares the count, so a busy neighbour can use up another's allowance. 16 repeaters are counted; the one whose window was opened longest ago is forgotten when the table is full, and starts a new count if it comes back. |
+| `mc.fw.stats` | `> gap 3, rate 12, drop 5`: adverts dropped by the gap, frames dropped by the rate and frames dropped by the drop rules, since boot. |
+
+### Meshtastic (`mt.fw.*`, `CONFIG_ZEPHTACORE_MESHTASTIC`)
+
+The same four commands, `mt.fw.drop`, `.gap`, `.rate` and `mt.fw.stats`, with their own settings and counters (`prefs.json` `zc{}`, keys `mfw_*`). They apply to a frame that is **new**: a copy of one already heard is a duplicate and is not screened, so a copy heard from a neighbour still pushes our repeat back; a copy of a frame already dropped is dropped again without being counted. Differences:
+
+- `drop` rules are ports: `text`, `position`, `nodeinfo`, `telemetry`, `traceroute`, `other` (any port not named, admin and store-and-forward among them). Routing (ACK and NAK) is never dropped. A frame of a channel this node holds no key for has no readable port, so no rule reaches it.
+- `gap` is minutes between two NodeInfo of one node that are kept, by node number. A NodeInfo on a channel carries no signature, so anyone with the channel key can send one; the gap opens only for a frame that passed every other check.
+- `rate` is frames a minute accepted from one neighbouring repeater, named by the relay byte of the header (the last byte of a node number; `0` means unknown and is not counted). Opaque frames count too. 16 repeaters are counted; the one whose window was opened longest ago is forgotten when the table is full.
+
+## Reception statistics (*ZephCore only*, repeater)
+
+What the repeater heard since boot, per protocol, in RAM (`clear stats` empties them). Read only.
+
+| Command | Description |
+|---------|-------------|
+| `mc.hopstats` / `mt.hopstats` | Frames heard by hops crossed: `> 0:12 1:5 7+:1 ?:2`, only the buckets with frames, `7+` seven or more, `?` Meshtastic frames whose sender set no `hop_start`. MeshCore counts flood frames (the hashes in the path), every copy heard; Meshtastic counts `hop_start - hop_limit` of the frames its channels or the opaque path took. `> none` when empty. |
+| `mc.relays` / `mt.relays` | Who delivered the frames, most first: `> 3f:120 a1b2:40`. MeshCore: the last hash of the path of a flood frame (1 to 3 bytes, per `path.hash.mode`); a frame with no hops has none. Meshtastic: the relay byte of the header, which is the last byte of a node number (`mt.neighbors` shows the node). 16 relays are kept; a full table drops the one not heard for over an hour, else the one with fewest frames. |
+
+## Ping bot (*ZephCore only*)
+
+The companion and the repeater answer a ping with how the frame was heard and the route it took. It listens only on two fixed channels, which cannot be changed: MeshCore `#bot` and Meshtastic `Bots` (default key variant 2). On the companion they are the channels with those names (`#bot` and `#mt-bots`, both added by default); the repeater holds them only while its protocol's bot is on, so with the bot off it opens no group packet it did not open before. Each protocol is switched on, and given the command it answers to, on its own, and it cannot be switched on without that command, which can be changed later. Settings persist in `prefs.json` (`zc{}`, keys `ping_*`). The room server and direct messages do not answer, and the frequency error is not reported.
+
+```
+@[Ana] direct (+7.5)
+@[Ana] 3 hops                                                 (MeshCore: the whole route, one hop per line)
+↓Montjuic RPT
+↓77
+↓Tibidabo?(-88/+7.5)                                          (RSSI/SNR stuck to the last hop)
+@[Ana] 2 hops, last Montjuic RPT, SNR 7.5 dB                  (Meshtastic: the last relay only)
+```
+
+MeshCore flood packets carry the hash of every repeater they crossed, first repeater after the sender first; Meshtastic frames carry only the last byte of the node that relayed them, so only that hop is shown. The companion uses names up to 14 bytes from its contacts, with a `?` when several contacts share the hash, and hex when there is no match. The repeater learns up to 128 names from repeater adverts, including adverts received through other repeaters, with the bot on or off; `mc.neighbors` names its neighbours from the same table. A hop gets a name of up to 10 bytes if its path hash is 2 or more bytes long and there is one match; otherwise (unknown, ambiguous, or the 1-byte hashes MeshCore uses by default) it is shown in hex. An advert older than the one already kept does not change the name, and control characters and `@` in a name are shown as `_`. The oldest entry is replaced when the table fills, and reboot clears it. Meshtastic ping replies from a repeater show the relay byte in hex. A route that does not fit ends in a `..` line. In MeshCore the signal is `(RSSI/SNR)` in dBm and dB, or just the one that is on. A Meshtastic frame whose sender set no `hop_start` has no hop count: if a relay other than the sender passed it, the answer says `relayed` and the hop filters treat it as not direct. On Meshtastic the answer is a reply to the ping and has no `@[name]`.
+
+| Command | Description |
+|---------|-------------|
+| `mc.ping.enable on <command>` / `mt.ping.enable on <command>` (`1` for `on`) | Answer `<command>` on that protocol and turn its bot on. `<command>` is 1 to 15 characters, no spaces (for example `/ping`), and not `direct` or `relayed`, the first word of an answer. Without it, `on` works only when a command is already set. |
+| `mc.ping.enable` / `mc.ping.enable off` (or `0`; same for `mt.ping.enable`) | Whether the bot answers (default off). Off keeps the command. |
+| `mc.ping.trigger` / `mc.ping.trigger <command>` (same for `mt.ping.trigger`) | The command, changed without touching on or off. The whole message must equal it, without regard to case and to the spaces around it. Empty until set. |
+| `mc.ping` / `mt.ping` | `> on /ping \| answered 12, ignored 3`: state, command, pings answered and pings the hop filters or the answer limit turned away since boot. |
+| `zc.ping.snr` / `zc.ping.snr on\|off\|1\|0` | Show the SNR (default on). Shared by both protocols. |
+| `zc.ping.rssi` / `zc.ping.rssi on\|off\|1\|0` | Show the RSSI (default off). Shared. |
+| `zc.ping.ignore.direct` / `zc.ping.ignore.direct on\|off\|1\|0` | Do not answer a ping heard with 0 hops (default off). Shared. |
+| `zc.ping.ignore.remote` / `zc.ping.ignore.remote on\|off\|1\|0` | Do not answer a ping heard with 1 or more hops (default off). Shared. |
+
+Anyone on the channel can trigger an answer, so each protocol gives at most 6 answers a minute; a ping past that is not answered and counts as `ignored`. On the companion the answer is also shown to the app as a message from this node. On the repeater, while the Meshtastic bot is on, frames on `Bots` follow the normal repeat policy instead of `mt.relay.opaque`. `mt.ping.*` does not exist in builds without Meshtastic. The Meshtastic bot answers only while `mt.enable` is on.
 
 ---
 
@@ -378,13 +482,13 @@ Companion builds only. Local only: they run from USB and the app's CLI, and a re
 
 | Command | Description |
 |---------|-------------|
-| `help` / `?` | Lists the commands in this section. There is no global help |
+| `help` / `?` | Lists the commands in this section, plus the `mt/`, `mc/`, `zc/` extension groups (`help mt`, `help mc`, `help zc`) |
 | `get v.contact` | Whether the virtual contact that delivers device notices to the app is shown: `v.contact: on` or `off` |
 | `set v.contact <on\|off\|1\|0>` | Default **on**. `off` removes the contact from the app and is the only durable way to disable its notices |
 | `get v.batteryalert` | Low-battery alert threshold: `v.batteryalert: <mV> mV`, `default (<mV> mV)` or `off` |
 | `set v.batteryalert <mv\|0\|default>` | `0` = off, else 1–5000 mV. `default` is the auto-shutdown threshold + 200 mV, or 3500 mV on a build without auto-shutdown. The alert is a v-contact notice, so it needs `v.contact on`; it fires on the third low reading in a row (30 s apart), never on external power, and once per discharge — it re-arms on external power, on recovery to 150 mV above the threshold, or when the threshold is changed |
 | `get autoshutdown` | Low-battery power-off threshold: `autoshutdown: <mV> mV` or `autoshutdown: off` |
-| `set autoshutdown <mv>` | `0` = off, else 1–5000 mV, digits only. Below it the node powers off to protect the cell, on the third low reading in a row (30 s apart) and never while externally powered. Only on builds with `CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS` above 0, which is the default: 3200 on nRF52, 0 elsewhere, where both `autoshutdown` commands are absent |
+| `set autoshutdown <mv>` | `0` = off, else 2900–4200 mV (on a board with a battery wake, up to 300 mV under its wake voltage: 3300 mV on the ProMicro SX1262, 3080 mV on the GAT562 30S), digits only; anything else is refused, so the value survives a reboot. Below it the node powers off to protect the cell, on the third low reading in a row (30 s apart) and never while externally powered. Only on builds with `CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS` above 0, which is the default: 3200 on nRF52, 0 elsewhere, where both `autoshutdown` commands are absent. The node-wide form is `zc.autoshutdown`, below |
 
 ---
 
@@ -480,6 +584,17 @@ The observer role (ESP32, `boards/common/observer.conf`) has its own CLI and, ap
 | `get probe.interval` | *(ZephCore only)* Seconds between periodic radio measurements (noise-floor sample + CAD probe). 0 = CAD probing off |
 | `get loop.wakes` | *(ZephCore only)* Debug builds only (`CONFIG_ZEPHCORE_LOOP_WAKE_STATS`, on in `debug.conf`). Event-loop wakes since boot: `wakes=N up=Ss` then a count per event bit (`bN=`, the role's `MESH_EVENT_*` bit numbers; one wake can carry several bits). Wakes per second = wakes / up. Read it twice and take the difference to measure a window. |
 | `get mem [<n>]` | *(ZephCore only)* Builds with `CONFIG_ZEPHCORE_MEM_STATS` only (off by default, also in `debug.conf`). One line per call, `n` counting from 0 (the default): first the threads, `t <n> <name> prio=<p> size=<stack bytes> peak=<used> free=<unused>`, then the kernel heaps, `h <n> <address> size=<bytes> alloc=<now> peak=<max>`, then `end`. For sizing stacks and heaps against measured use; resolve a heap address with `nm` on `zephyr.elf`. |
+| `zc.tx.stalls` | *(ZephCore only)* Times the node could not transmit for 4 s, per cause — what the `ERR_EVENT_CAD_TIMEOUT` bit (err flags `2`) stands for. `lbt`: the radio's CAD kept refusing the transmit; `rx`: the receive gate stayed closed and the dispatcher restarted RX. `n` count, `ago` seconds since last, `max` longest streak in ms (`lbt n=3 ago=65s max=8200ms \| rx n=0`). Reset by `clear stats`. |
+| `zc.autoshutdown` / `zc.autoshutdown <mv>` | *(ZephCore only)* Low-battery power-off for every role, `> <mV> mV` or `> off`; `0` = off, else 2900 mV up to 300 mV under the board's wake voltage (`battery-wake-mv`), digits only. Only on boards with `CONFIG_ZEPHCORE_BATTERY_WAKE` (`promicro_sx1262` max `3300`, `gat562_30s` max `3080`) or companions with auto-shutdown enabled; servers elsewhere reply `Error: not available on this board`. |
+| `zc.info` | *(ZephCore only)* One line summary: `> fw <version> \| up ... \| battery <mV> \| flash <used>/<tot>K \| heap <now>/<tot>K (peak <max>K) \| contacts <used>/<cap>`. |
+| `zc.stats` | *(ZephCore only)* One line summary: `> mc: rx ..., tx ..., err ..., flood ..., direct ..., air ..., queue ... \| mt: ...`. `clear stats` resets counters. |
+| `zc.rescue` | *(ZephCore only)* Repeater and room server rescue copy in settings NVS: `> identity ok, prefs ok, regions ok [room ok] \| restores <n>, last <utc>`. |
+| `mc.room.enable` / `mc.room.enable on\|off\|1\|0` | *(ZephCore only, repeater with `CONFIG_ZEPHCORE_REPEATER_ROOM=y`)* Enables or disables the secondary virtual Room Server (`ADV_TYPE_ROOM`, `/lfs/repeater/room.id`, `/lfs/repeater/room_acl`, default `off`). |
+| `mc.room.access` / `mc.room.access open\|readonly\|private` | *(ZephCore only, repeater with `CONFIG_ZEPHCORE_REPEATER_ROOM=y`)* Virtual room access policy (default `open`); updates derived room advert name (`"<name> Room"`, `"<name> Room [RO]"`, `"<name> Room [Priv]"`). |
+| `mc.room.password` / `mc.room.password <pass>\|clear` | *(ZephCore only, repeater with `CONFIG_ZEPHCORE_REPEATER_ROOM=y`)* Member write password (1–15 chars) for the virtual room, independent of `guest.password`. |
+| `mc.room.post <text>` | *(ZephCore only, repeater with `CONFIG_ZEPHCORE_REPEATER_ROOM=y`)* Posts a system message to the virtual room while enabled. |
+| `mc.room.advert` / `mc.room.advert.zerohop` | *(ZephCore only, repeater with `CONFIG_ZEPHCORE_REPEATER_ROOM=y`)* Sends a flood or direct advert for the virtual room. |
+| `mc.room.acl` | *(ZephCore only, repeater with `CONFIG_ZEPHCORE_REPEATER_ROOM=y`)* Lists the virtual room ACL entries. |
 | `get dc.restarts` | *(ZephCore only)* Duty-cycle re-arm counter — RxTimeout re-arms **plus** parked-RX watchdog recoveries, sharing one total. **Read it as a rate: divide by uptime.** A bare count is not interpretable, and the two sources it merges cost very differently. An RxTimeout re-arm is ~7 ms of deaf time (the `Calibrate(ALL)` gap in the driver's `restart_rx`) after which the chip returns to duty cycle immediately — packets, not power. A watchdog recovery means the chip sat parked in *full RX* for one to two watchdog periods (`2·(preamble+8)` symbols, floored at 250 ms) — power, not packets, since parked RX still receives. The counter cannot tell you which, so read the worst case. **Measured normal: ~250/hr on a high site at SF8/BW 62.5** (one every ~14 s), where the worst case — every event a park — costs about 3.5% of the duty cycle's savings. Nothing to act on below roughly **2000/hr**; above that the parked-RX share starts eating a meaningful fraction of the saving and it becomes worth splitting the counter to find out. A high rate means the preamble detector is tripping without a decodable packet following, which on an elevated site is usually distant marginal traffic rather than interference — cross-check `get cad.stats`, whose adaptive detPeak offset rises independently in a genuinely busy RF environment. Reset by `clear stats`. |
 | `get lbt.cadsym` / `set lbt.cadsym <4\|8\|16>` | *(ZephCore only, LBT-logging builds: `lbt_logging.conf`)* LBT CAD length in symbols, for trials. RAM only; a reboot returns to 4. The node caps it so 8 preamble symbols remain (4 only at SF9 and above), the backoff slot follows it, and setting it resets the `get cad.stats` probe statistics. |
 | `get cad` | Always `on` — ZephCore performs CAD/LBT unconditionally and has no enable knob. Kept as a boolean reply for Arduino MeshCore app compatibility; the real status lives in `get cad.stats`. |
