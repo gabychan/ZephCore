@@ -139,7 +139,9 @@ void RepeaterMesh::roomLoadAcl()
 {
 	_room_acl.load(_store->getFS(), _room_id);
 	for (int i = 0; i < _room_acl.getNumClients(); i++) {
-		_room_acl.getClientByIdx(i)->last_timestamp = _replay_floor;
+		ClientInfo *c = _room_acl.getClientByIdx(i);
+		c->last_timestamp = _replay_floor;
+		c->last_req_timestamp = _replay_floor;  /* ZTC: 1.18.3 LLD 07 §28 */
 	}
 	_room_next_client_idx = 0;
 }
@@ -414,6 +416,11 @@ void RepeaterMesh::onSecondaryAnonDataRecv(mesh::Packet *packet, const uint8_t *
 	uint32_t sender_timestamp, sender_sync_since;
 	memcpy(&sender_timestamp, data, 4);
 	memcpy(&sender_sync_since, &data[4], 4);
+	/* ZTC: 1.18.3 LLD 07 §28 — password is text plus zero padding. */
+	if (!StrHelper::isTextThenPadding(&data[8], len - 8)) {
+		LOG_DBG("Virtual room: password is not text plus padding");
+		return;
+	}
 	data[len] = 0;
 
 	ClientInfo *client = nullptr;
@@ -467,12 +474,13 @@ void RepeaterMesh::onSecondaryAnonDataRecv(mesh::Packet *packet, const uint8_t *
 		bool secret_changed = memcmp(client->shared_secret, secret, PUB_KEY_SIZE) != 0;
 
 		client->last_timestamp = sender_timestamp;
+		client->last_req_timestamp = sender_timestamp;  /* ZTC: 1.18.3 LLD 07 §28 */
 		client->extra.room.sync_since = sender_sync_since;
 		client->extra.room.pending_ack = 0;
 		client->extra.room.push_failures = 0;
 		client->last_activity = getRTCClock()->getCurrentTime();
-		if (!client->isAdmin()) {
-			client->permissions &= ~0x03;
+		if ((perms & PERM_ACL_ROLE_MASK) > (client->permissions & PERM_ACL_ROLE_MASK)) {
+			client->permissions &= ~PERM_ACL_ROLE_MASK;
 			client->permissions |= perms;
 		}
 		memcpy(client->shared_secret, secret, PUB_KEY_SIZE);
@@ -488,12 +496,12 @@ void RepeaterMesh::onSecondaryAnonDataRecv(mesh::Packet *packet, const uint8_t *
 			}
 		}
 	} else {
-		/* Known client, blank password: the replay rule of a password login applies. */
+		/* ZTC: 1.18.3 LLD 07 §28 — blank re-login clears forged request mark without moving last_timestamp. */
 		if (sender_timestamp <= client->last_timestamp) {
 			LOG_WRN("Possible virtual room login replay attack");
 			return;
 		}
-		client->last_timestamp = sender_timestamp;
+		client->last_req_timestamp = sender_timestamp;
 		if (sender_sync_since > 0) {
 			client->extra.room.sync_since = sender_sync_since;
 		}
@@ -581,6 +589,15 @@ void RepeaterMesh::onSecondaryPeerDataRecv(mesh::Packet *packet, uint8_t type, i
 		      flags == TXT_TYPE_CLI_COMMAND)) {
 			return;
 		}
+		/* ZTC: 1.18.3 LLD 07 §28 — text formatting and reply-echo guard. */
+		if (!StrHelper::isTextThenPadding(&data[5], len - 5, flags == TXT_TYPE_PLAIN)) {
+			LOG_DBG("Virtual room: text is not text plus padding");
+			return;
+		}
+		if (_reply_echo.matches(data, 5 + strnlen((const char *)&data[5], len - 5))) {
+			LOG_DBG("Virtual room: text is our own reply");
+			return;
+		}
 		if (sender_timestamp < client->last_timestamp) {
 			LOG_DBG("Virtual room: possible replay attack");
 			return;
@@ -658,6 +675,7 @@ void RepeaterMesh::onSecondaryPeerDataRecv(mesh::Packet *packet, uint8_t type, i
 				now++;
 			}
 			memcpy(temp, &now, 4);
+			_reply_echo.note(temp, 5 + text_len);  /* ZTC: 1.18.3 LLD 07 §28 */
 			mesh::Packet *reply = createDatagramFrom(_room_id, PAYLOAD_TYPE_TXT_MSG,
 								 client->id, secret, temp, 5 + text_len);
 			if (reply) {
@@ -673,11 +691,16 @@ void RepeaterMesh::onSecondaryPeerDataRecv(mesh::Packet *packet, uint8_t type, i
 	} else if (type == PAYLOAD_TYPE_REQ && len >= 5) {
 		uint32_t sender_timestamp;
 		memcpy(&sender_timestamp, data, 4);
-		if (sender_timestamp < client->last_timestamp) {
+		/* ZTC: 1.18.3 LLD 07 §28 — separate request replay mark and keep-alive padding. */
+		if (sender_timestamp < client->last_req_timestamp) {
 			LOG_DBG("Virtual room: possible REQ replay attack");
 			return;
 		}
-		client->last_timestamp = sender_timestamp;
+		if (data[4] == REQ_TYPE_KEEP_ALIVE && len > 9 && !StrHelper::isZeroPadding(&data[9], len - 9)) {
+			LOG_DBG("Virtual room: keep-alive is not 9 bytes plus padding");
+			return;
+		}
+		client->last_req_timestamp = sender_timestamp;
 		client->last_activity = getRTCClock()->getCurrentTime();
 		client->extra.room.push_failures = 0;
 

@@ -35,3 +35,11 @@ RX and TX (`RadioLibInterface::onNotify`, `setTransmitDelay`).
 - Left out: the window of our own Meshtastic frames stays 2^3 (Meshtastic scales it with channel utilisation; done
   since, ADR 0028), `client_base`
   has no late clamp for favourites, and the slot time covers sub-GHz only.
+
+## Amendment (1.18.3)
+
+Upstream `1.18.3-zephcore` replaced MeshCore's adaptive flood/direct contention model with fixed-window `LbtBackoff`
+(`wait_rx_end`, `holdTxUntil` from the stamped RX end, `requeueOutbound`, and `cad.ceiling`). On the 1.18.3 sync
+(`sync/1.18.3`), MeshCore packets adopt upstream `1.18.3` `LbtBackoff` (`_flood_is_reply` draws `computeForwardDelay()`),
+while Meshtastic (`isForeign()`) frames retain per-frame redraw (`Dispatcher::recontendForeign()` + `moveForeignWindow()`)
+because Meshtastic still relies on post-frame contention windows (`ROUTER` < `CLIENT` < `ROUTER_LATE`).

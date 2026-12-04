@@ -5,6 +5,7 @@
 
 #pragma once
 
+/* ZTC: Companion extensions (OfflineQueue, NeighbourList, PingBot, UI dashboard, Meshtastic) */
 #include <helpers/ContactChange.h>
 #include <helpers/RateLimiter.h>
 #include <helpers/BaseChatMesh.h>
@@ -56,6 +57,7 @@
 /* 1 header + 32 pubkey + 1 type + 1 flags + 1 path_len + 64 path + 32 name + 4*4 fields */
 #define CONTACT_FRAME_SIZE 148
 
+/* ZTC: byte-sized offline queue capacity */
 #ifdef CONFIG_ZEPHCORE_OFFLINE_QUEUE_BYTES
 #define OFFLINE_QUEUE_BYTES CONFIG_ZEPHCORE_OFFLINE_QUEUE_BYTES
 #else
@@ -106,20 +108,20 @@ public:
 	CompanionMesh(mesh::Radio &radio, mesh::MillisecondClock &ms, mesh::RNG &rng,
 		mesh::RTCClock &rtc, mesh::PacketManager &mgr, mesh::MeshTables &tables,
 		ZephyrDataStore &store);
-	ping::Stats *pingStats() { return &_ping_stats; }
+	ping::Stats *pingStats() { return &_ping_stats; }  /* ZTC */
 
 	void begin();
 	void loop();
 
-	int getOfflineQueueCount() const { return _offline_queue.count(); }
+	int getOfflineQueueCount() const { return _offline_queue.count(); }  /* ZTC */
 
 	/* The one self-advert path (app command and UI buttons alike), so every
 	 * advert honours the location policy, path-hash mode and default scope.
 	 * False if the packet pool was full. */
 	bool sendSelfAdvert(bool flood) override;
-	/* "get z.mc.neighbors": repeaters heard with no hops, best SNR first. */
+	/* ZTC: "get mc.neighbors": repeaters heard with no hops, best SNR first. */
 	void formatMcNeighbours(char *reply, size_t cap, size_t page, bool recent);
-	/* The dashboard page: the best neighbours of each side, and the Meshtastic counters and setup. */
+	/* ZTC: The dashboard page: the best neighbours of each side, and the Meshtastic counters and setup. */
 	void fillDashboardSides(struct ui_dash &d);
 
 	/* One companion-protocol frame from the app; true if handled. */
@@ -133,7 +135,7 @@ public:
 	void setRadioReconfigureCallback(RadioReconfigureCallback cb) { _radio_reconfig_cb = cb; }
 	void setPinChangeCallback(PinChangeCallback cb) { _pin_change_cb = cb; }
 	void setCLICallback(CompanionCLICallback cb) { _cli_exec_cb = cb; }
-	/* Where a line nobody asked for goes on the text console (a traceroute's answer). */
+	/* ZTC: Where a line nobody asked for goes on the text console (a traceroute's answer). */
 	void setConsoleNotice(void (*cb)(const char *line)) { _console_notice = cb; }
 
 	/* The companion CLI (upstream MyMesh::handleCommand). Front-ends: the app's
@@ -245,7 +247,7 @@ protected:
 	uint32_t calcDirectTimeoutMillisFor(uint32_t pkt_airtime_millis, uint8_t path_len) const override;
 	void onSendTimeout() override;
 	void onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt, uint32_t timestamp, const char *text) override;
-	/* Channels may share a secret, so a caller that knows the slot passes it. */
+	/* ZTC: Channels may share a secret, so a caller that knows the slot passes it; also ping bot. */
 	void deliverChannelMessage(uint8_t channel_idx, mesh::Packet *pkt, uint32_t timestamp, const char *text);
 	void pingReply(ping::Protocol w, uint8_t channel_idx, ChannelDetails &ch, const ping::Heard &heard, const char *text);
 	static int pingName(void *ctx, ping::Protocol w, const uint8_t *hash, uint8_t size, char *out, size_t cap);
@@ -289,10 +291,11 @@ protected:
 	uint32_t getInitialFloodJitter(const mesh::Packet *packet) override;
 
 	uint8_t getDutyCyclePercent() const override;
+	uint32_t getLbtCeilingMs() const override { return (uint32_t)prefs.cad_ceiling * 1000U; }
 	uint8_t getExtraAckTransmitCount() const override;
 
 #if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
-	/* Zephtacore: a frame that is not MeshCore goes to the Meshtastic bridge first. */
+	/* ZTC: a frame that is not MeshCore goes to the Meshtastic bridge first. */
 	bool onRecvForeign(const uint8_t raw[], int len, float snr, float rssi) override;
 	uint32_t getForeignContentionDelay(const mesh::Packet* packet) override { return _mtport.contentionDelay(*packet); }
 #endif
@@ -318,8 +321,8 @@ protected:
 
 private:
 #if IS_ENABLED(CONFIG_ZEPHTACORE_MESHTASTIC)
-	/* ---- Meshtastic bridge, see app/CompanionMeshtastic.cpp ----
-	 * Channels "#mt-<name>" (added with z.mt.channel.add) are Meshtastic channels;
+	/* ZTC: Meshtastic bridge, see app/CompanionMeshtastic.cpp.
+	 * Channels "#mt-<name>" (added with mt.channel.add) are Meshtastic channels;
 	 * Meshtastic nodes appear as contacts keyed by a key derived from their node
 	 * number. Nothing here enters the MeshCore routing path. */
 	struct MtSink : mt::Sink {
@@ -447,10 +450,10 @@ public:
 	static constexpr uint32_t MT_ACK_TIMEOUT_MS = 20000;
 	/* Adds the channels of CONFIG_ZEPHTACORE_DEFAULT_CHANNELS that are not in the list. */
 	void mtAddDefaultChannels();
-	/* z.mt.* settings changed through the CLI, and its stats. */
+	/* mt.* settings changed through the CLI, and its stats. */
 	void mtPrefsChanged();
 	const char* sendMtNodeInfo();
-	/* z.mt.channel.add: creates its slot; false when the app cannot hold it. */
+	/* mt.channel.add: creates its slot; false when the app cannot hold it. */
 	bool mtChannelAdded(const char *slot);
 	/* The app is about to write slot idx. A #mt- name that carries its own secret is taken when the table
 	 * holds it (a move) or when it renames the entry of that slot; any other #mt- slot is refused: false,
@@ -458,9 +461,9 @@ public:
 	bool mtSlotRewritten(int idx, const ChannelDetails &next);
 	/* Drops the entries no slot holds, once the app has stopped writing channels. */
 	void mtDropOrphanChannels();
-	/* z.mt.channel.remove: frees the slot of that name. */
+	/* mt.channel.remove: frees the slot of that name. */
 	void mtChannelRemoved(const char *slot);
-	/* The receiver takes Meshtastic frames while z.mt.enable is on. */
+	/* The receiver takes Meshtastic frames while mt.enable is on. */
 	void mtApplyListen();
 	void mtFormatStats(char *reply, size_t cap) const;
 	void mtFormatNeighbours(char *reply, size_t cap, size_t page, bool recent);
@@ -476,7 +479,7 @@ private:
 	mesh::MainBoard *_board = nullptr;
 	RadioReconfigureCallback _radio_reconfig_cb;
 	PinChangeCallback _pin_change_cb;
-	void (*_console_notice)(const char *line) = nullptr;
+	void (*_console_notice)(const char *line) = nullptr;  /* ZTC */
 
 	/* Contact dump. The bound and the v-contact's inclusion are snapshotted at
 	 * PACKET_CONTACT_START, so the dump never streams more than the total it
@@ -489,6 +492,7 @@ private:
 	uint32_t _contact_iter_lastmod;
 	uint32_t _contact_iter_since;  /* only contacts with lastmod > this */
 
+	/* ZTC: Byte-sized offline message queue */
 	OfflineQueue<OFFLINE_QUEUE_BYTES, MAX_FRAME_SIZE> _offline_queue;
 	bool _sync_pending;  /* the last peeked message is not yet ACKed by the app */
 
@@ -537,11 +541,11 @@ private:
 	 * onDiscoveredContact() can tell an addition or a real change (name,
 	 * type, position) from a re-advert. Set by onAdvertRecv() around the
 	 * base class call. */
-	ContactSnapshot _advert_prev;
-	struct McNeighbours;
-	struct MtNeighbours;
-	neighbours::Table _mc_neighbours;  /* repeaters heard with no hops, by the first 4 bytes of the key */
-	void snapshotAdvertPrev(const ContactInfo *c);
+	ContactSnapshot _advert_prev;  /* ZTC */
+	struct McNeighbours;           /* ZTC */
+	struct MtNeighbours;           /* ZTC */
+	neighbours::Table _mc_neighbours;  /* ZTC: repeaters heard with no hops, by the first 4 bytes of the key */
+	void snapshotAdvertPrev(const ContactInfo *c);  /* ZTC */
 
 	/* Forward-only: our clock stamps outgoing DMs, and peers keep per-sender
 	 * replay high-water marks. */

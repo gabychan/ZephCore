@@ -17,11 +17,11 @@ static File openWrite(FILESYSTEM* _fs, const char* filename) {
 void ClientACL::load(FILESYSTEM* fs, const mesh::LocalIdentity& self_id) {
   _fs = fs;
   num_clients = 0;
-  if (_fs->exists(_filename)) {  // ZEPHCORE: was ACL_FILE
+  if (_fs->exists(_filename)) {  // ZTC: was ACL_FILE
   #if defined(RP2040_PLATFORM)
-    File file = _fs->open(_filename, "r");  // ZEPHCORE: was ACL_FILE
+    File file = _fs->open(_filename, "r");  // ZTC
   #else
-    File file = _fs->open(_filename);  // ZEPHCORE: was ACL_FILE
+    File file = _fs->open(_filename);  // ZTC
   #endif
     if (file) {
       bool full = false;
@@ -64,7 +64,7 @@ void ClientACL::load(FILESYSTEM* fs, const mesh::LocalIdentity& self_id) {
 
 void ClientACL::save(FILESYSTEM* fs, bool (*filter)(ClientInfo*)) {
   _fs = fs;
-  File file = openWrite(_fs, _filename);  // ZEPHCORE: was ACL_FILE
+  File file = openWrite(_fs, _filename);  // ZTC
   if (file) {
     uint8_t unused[2];
     memset(unused, 0, sizeof(unused));
@@ -89,8 +89,8 @@ void ClientACL::save(FILESYSTEM* fs, bool (*filter)(ClientInfo*)) {
 
 bool ClientACL::clear() {
   if (!_fs) return false; // no filesystem, nothing to clear
-  if (_fs->exists(_filename)) {  // ZEPHCORE: was ACL_FILE
-    _fs->remove(_filename);  // ZEPHCORE: was ACL_FILE
+  if (_fs->exists(_filename)) {  // ZTC
+    _fs->remove(_filename);  // ZTC
   }
   for (int i = 0; i < MAX_CLIENTS; i++) clients[i].clear();  // ZEPHCORE: was memset
   num_clients = 0;
@@ -142,6 +142,7 @@ bool ClientACL::applyPermissions(const mesh::LocalIdentity& self_id, const uint8
     }
   } else {
     if (key_len < PUB_KEY_SIZE) return false;   // need complete pubkey when adding/modifying
+    if (mesh::Identity::isSmallOrder(pubkey)) return false;  // ZEPHCORE: all-zero ECDH secret
 
     mesh::Identity id(pubkey);
     c = putClient(id, 0);
