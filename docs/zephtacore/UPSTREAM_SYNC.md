@@ -1,5 +1,7 @@
 # Upstream Sync Runbook (`ZephCore` → `ZephtaCore`)
 
+Sync logs: [1.18.3](sync-1.18.3.md).
+
 Repeatable procedure for integrating upstream `X.Y.Z-zephcore` releases into ZephtaCore while keeping the fork's delta small, auditable, and conflict-free. See [ADR 0031](../adr/ztc/0031-upstream-sync-and-fork-seams.md).
 
 ## 1. Sync Procedure
