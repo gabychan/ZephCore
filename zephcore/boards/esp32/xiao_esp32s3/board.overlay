@@ -38,13 +38,6 @@
 			zephyr,code = <INPUT_BTN_0>;
 		};
 	};
-
-	/* Battery: 2:1 divider (2 x 4.7k) from BAT+ to D0 (GPIO1 = ADC1 ch0).
-	 * 8800 nominal (1100 mV ref x 4 gain x 2), 8890 calibrated; see README.md. */
-	zephyr,user {
-		io-channels = <&adc0 0>;
-		vbat-mv-multiplier = <8890>;
-	};
 };
 
 /* GPIO21 is the user button on the Wio-SX1262 kit (as upstream MeshCore:
@@ -104,18 +97,3 @@
  * (and the observer/repeater serial CLI that falls back to it) onto GPIO43/44
  * in every build of this board, including the ones still using USB Serial/JTAG. */
 #include "../../common/esp32s3_usb_otg.dtsi"
-
-/* Battery ADC channel (ADC unit 1 -> GPIO1 = ch0). */
-&adc0 {
-	status = "okay";
-	#address-cells = <1>;
-	#size-cells = <0>;
-
-	channel@0 {
-		reg = <0>;
-		zephyr,gain = "ADC_GAIN_1_4";
-		zephyr,reference = "ADC_REF_INTERNAL";
-		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
-		zephyr,resolution = <12>;
-	};
-};
