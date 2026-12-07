@@ -40,8 +40,7 @@
 	};
 
 	/* Battery: 2:1 divider (2 x 4.7k) from BAT+ to D0 (GPIO1 = ADC1 ch0).
-	 * Nominal 1100 mV ref x 4 gain x 2 = 8800; 8890 is calibrated against a
-	 * multimeter (4022 mV read 4026 mV). */
+	 * 8800 nominal (1100 mV ref x 4 gain x 2), 8890 calibrated; see README.md. */
 	zephyr,user {
 		io-channels = <&adc0 0>;
 		vbat-mv-multiplier = <8890>;
